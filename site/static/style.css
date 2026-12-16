@@ -2609,3 +2609,44 @@ a:focus:not(:focus-visible) {
 		flex: 1 1 8rem;
 	}
 }
+
+.job-history {
+	margin-top: 2.5rem;
+}
+.job-history h2 {
+	margin-bottom: 1rem;
+	font-family: var(--font-heading);
+	font-size: 1.35rem;
+	color: var(--color-heading);
+}
+.jobs-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 0.9rem;
+}
+/* biome-ignore lint/style/noDescendingSpecificity: Job table styles are scoped to the machines page. */
+.jobs-table th,
+.jobs-table td {
+	padding: 0.65rem 0.75rem;
+	border-bottom: 1px solid var(--color-border);
+	text-align: left;
+	vertical-align: top;
+	overflow-wrap: anywhere;
+}
+/* biome-ignore lint/style/noDescendingSpecificity: Job table styles are scoped to the machines page. */
+.jobs-table th {
+	color: var(--color-text-muted);
+	font-weight: 600;
+	white-space: nowrap;
+}
+.jobs-empty {
+	color: var(--color-text-muted);
+}
+@media (max-width: 720px) {
+	.job-history {
+		overflow-x: auto;
+	}
+	.jobs-table {
+		min-width: 42rem;
+	}
+}

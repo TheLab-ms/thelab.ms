@@ -3,9 +3,11 @@
 /** @typedef {{ edge: string, token: string, expires: number, renew: number }} Access */
 /** @typedef {{ controller: AbortController, timeout?: ReturnType<typeof setTimeout> }} Operation */
 /** @typedef {{ Name: string, Status: string, Remaining: string, Updated: string, Image: string, Unavailable: boolean }} Card */
+/** @typedef {{ id: number, printer: string, file: string, status: string, preheat: string, stop_reason: string, started_at: string, ended_at: string | null }} Job */
 
 const statusLine = /** @type {HTMLElement} */ (document.getElementById('refresh-status'));
 const printers = /** @type {HTMLElement} */ (document.getElementById('printers'));
+const jobs = /** @type {HTMLElement} */ (document.getElementById('print-jobs'));
 let stopped = false,
 	suspended = false;
 /** @type {Operation | undefined} */
@@ -39,6 +41,7 @@ function denyAccess() {
 function clearDashboard() {
 	clearImages();
 	printers.replaceChildren();
+	jobs.replaceChildren();
 }
 
 function cancelRefresh() {
@@ -144,6 +147,82 @@ function validateCards(cards, edge) {
 }
 
 /**
+ * @param {unknown} job
+ * @returns {job is Job}
+ */
+function isJob(job) {
+	if (typeof job !== 'object' || job === null) return false;
+	const fields = /** @type {Partial<Record<string, unknown>>} */ (job);
+	return (
+		typeof fields.id === 'number' &&
+		Number.isInteger(fields.id) &&
+		typeof fields.printer === 'string' &&
+		typeof fields.file === 'string' &&
+		typeof fields.status === 'string' &&
+		['printing', 'completed', 'failed', 'stopped', 'interrupted'].includes(fields.status) &&
+		typeof fields.preheat === 'string' &&
+		typeof fields.stop_reason === 'string' &&
+		typeof fields.started_at === 'string' &&
+		!Number.isNaN(Date.parse(fields.started_at)) &&
+		(fields.ended_at === null ||
+			(typeof fields.ended_at === 'string' && !Number.isNaN(Date.parse(fields.ended_at))))
+	);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {Job[]}
+ */
+function validateJobs(value) {
+	if (!Array.isArray(value) || value.length > 50 || !value.every(isJob)) throw new Error('Invalid print jobs');
+	return value;
+}
+
+/** @param {string | null} value */
+function formatTime(value) {
+	return value === null ? '—' : new Date(value).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/** @param {Job[]} recent */
+function renderJobs(recent) {
+	jobs.replaceChildren();
+	if (!recent.length) {
+		jobs.append(element('p', 'No print jobs recorded yet.', 'jobs-empty'));
+		return;
+	}
+	const table = element('table', undefined, 'jobs-table');
+	const head = element('thead');
+	const headRow = element('tr');
+	for (const label of ['Printer', 'Status', 'File', 'Started', 'Ended', 'Note']) {
+		headRow.append(element('th', label));
+	}
+	head.append(headRow);
+	const body = element('tbody');
+	/** @type {Record<string, string>} */
+	const labels = {
+		printing: 'Printing',
+		completed: 'Completed',
+		failed: 'Failed',
+		stopped: 'Stopped',
+		interrupted: 'Interrupted',
+	};
+	for (const job of recent) {
+		const row = element('tr');
+		row.append(
+			element('td', job.printer),
+			element('td', labels[job.status]),
+			element('td', job.file || '—'),
+			element('td', formatTime(job.started_at)),
+			element('td', formatTime(job.ended_at)),
+			element('td', job.stop_reason || '—'),
+		);
+		body.append(row);
+	}
+	table.append(head, body);
+	jobs.append(table);
+}
+
+/**
  * @template {keyof HTMLElementTagNameMap} K
  * @param {K} tag
  * @param {string} [text]
@@ -198,14 +277,18 @@ async function refresh() {
 			redirect: 'error',
 			signal,
 		};
-		const response = await fetch(new URL('/api/printers', edge), options);
+		const [printerResponse, jobsResponse] = await Promise.all([
+			fetch(new URL('/api/printers', edge), options),
+			fetch(new URL('/api/print-jobs', edge), options),
+		]);
 		if (!usable()) return;
-		if ([401, 403].includes(response.status)) {
+		if ([401, 403].includes(printerResponse.status) || [401, 403].includes(jobsResponse.status)) {
 			denyAccess();
 			return;
 		}
-		if (!response.ok) throw new Error('Status unavailable');
-		const cards = validateCards(await response.json(), edge);
+		if (!printerResponse.ok || !jobsResponse.ok) throw new Error('Status unavailable');
+		const cards = validateCards(await printerResponse.json(), edge);
+		const recentJobs = validateJobs(await jobsResponse.json());
 		if (!usable()) return;
 		clearDashboard();
 		/** @type {{ image: HTMLImageElement, path: string }[]} */
@@ -246,6 +329,7 @@ async function refresh() {
 			images.push({ image, path: card.Image });
 		}
 		if (!cards.length) printers.append(element('p', 'No printers are configured yet.'));
+		renderJobs(recentJobs);
 		statusLine.textContent = '';
 		await Promise.all(
 			images.map(async ({ image, path }) => {

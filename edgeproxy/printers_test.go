@@ -756,3 +756,48 @@ func TestProtectedPrinterStatusAndSnapshot(t *testing.T) {
 		t.Fatal("missing initial state")
 	}
 }
+
+func TestPrinterReportTracksBedAndFileAndNotifies(t *testing.T) {
+	p := &printer{config: printerConfig{Name: "Maker", SerialNumber: "serial", AccessCode: "secret"}}
+	var got printerStatus
+	var serial, name string
+	calls := 0
+	p.observe = func(s, n string, status printerStatus) {
+		serial, name, got = s, n, status
+		calls++
+	}
+	p.report([]byte(`{"print":{"gcode_state":"RUNNING","bed_temper":31.5,"bed_target_temper":60,"gcode_file":"part.gcode"}}`))
+	if calls != 1 || serial != "serial" || name != "Maker" || got.State != "RUNNING" ||
+		got.BedTemper != 31.5 || got.BedTarget != 60 || got.File != "part.gcode" {
+		t.Fatalf("report callback: calls=%d serial=%q name=%q status=%+v", calls, serial, name, got)
+	}
+	p.report([]byte(`{"print":{"subtask_name":"renamed.gcode"}}`))
+	if got.File != "renamed.gcode" {
+		t.Fatalf("subtask fallback file = %q", got.File)
+	}
+	// Command acknowledgements are logged, not treated as status changes.
+	p.report([]byte(`{"print":{"command":"stop","sequence_id":"1","result":"success"}}`))
+	if calls != 2 {
+		t.Fatalf("ack changed status: calls=%d", calls)
+	}
+}
+
+func TestStopCommandPayloadAndDisconnectedPrinter(t *testing.T) {
+	var command struct {
+		Print struct {
+			SequenceID string `json:"sequence_id"`
+			Command    string `json:"command"`
+			Param      string `json:"param"`
+		} `json:"print"`
+	}
+	if err := json.Unmarshal([]byte(stopCommand(12)), &command); err != nil {
+		t.Fatal(err)
+	}
+	if command.Print.SequenceID != "12" || command.Print.Command != "stop" || command.Print.Param != "" {
+		t.Fatalf("stop command = %+v", command.Print)
+	}
+	p := &printer{ctx: context.Background(), config: printerConfig{SerialNumber: "serial", AccessCode: "secret"}}
+	if err := p.stopJob(); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("disconnected stop error = %v", err)
+	}
+}

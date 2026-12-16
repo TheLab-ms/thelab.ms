@@ -12,6 +12,16 @@ const card = {
 	Image: '/machines/images/camera.jpg',
 	Unavailable: false,
 };
+const job = {
+	id: 7,
+	printer: 'Maker',
+	file: 'part.gcode',
+	status: 'stopped',
+	preheat: 'pending',
+	stop_reason: 'bed preheat limit',
+	started_at: '2026-01-02T03:04:05Z',
+	ended_at: '2026-01-02T03:05:06Z',
+};
 const jpeg = () => new Response(new Uint8Array([255, 216, 255, 217]), { headers: { 'Content-Type': 'image/jpeg' } });
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -53,6 +63,7 @@ interface Timer {
 function browser({ hidden = false } = {}) {
 	const nodes = {
 		printers: new FakeNode('div'),
+		'print-jobs': new FakeNode('div'),
 		'refresh-status': new FakeNode('div'),
 		'access-help': new FakeNode('div'),
 	};
@@ -82,7 +93,13 @@ function browser({ hidden = false } = {}) {
 		});
 	};
 	const normal: Fetch = async url =>
-		url === '/machines/data' ? data() : String(url).endsWith('/api/printers') ? Response.json([card]) : jpeg();
+		url === '/machines/data'
+			? data()
+			: String(url).endsWith('/api/printers')
+				? Response.json([card])
+				: String(url).endsWith('/api/print-jobs')
+					? Response.json([job])
+					: jpeg();
 	let respond = normal;
 	class BrowserURL extends URL {
 		static override createObjectURL(blob: Blob) {
@@ -173,16 +190,23 @@ type Browser = ReturnType<typeof browser>;
 
 const tokenRequests = (b: Browser) => b.requests.filter(([url]) => url === '/machines/data');
 const statusRequests = (b: Browser) => b.requests.filter(([url]) => String(url).endsWith('/api/printers'));
+const jobsRequests = (b: Browser) => b.requests.filter(([url]) => String(url).endsWith('/api/print-jobs'));
 const authorization = ([, init]: Request) => new Headers(init?.headers).get('Authorization');
 const image = (b: Browser) => b.nodes.printers.querySelectorAll('img')[0]!;
 const source = (url: string | URL) =>
-	url === '/machines/data' ? 'worker' : String(url).endsWith('/api/printers') ? 'status' : 'image';
+	url === '/machines/data'
+		? 'worker'
+		: String(url).endsWith('/api/printers')
+			? 'status'
+			: String(url).endsWith('/api/print-jobs')
+				? 'jobs'
+				: 'image';
 
 test('fetches status and images directly with in-memory bearer tokens; renders names as text', async () => {
 	const b = browser();
 	await settle();
 	assert.equal([...b.intervals.values()][0]!.ms, 5000);
-	assert.equal(b.requests.length, 3);
+	assert.equal(b.requests.length, 4);
 	assert.equal(b.requests[0]![0], '/machines/data');
 	assert.equal(b.requests[0]![1]?.credentials, 'same-origin');
 	for (const request of b.requests.slice(1)) {
@@ -199,9 +223,13 @@ test('fetches status and images directly with in-memory bearer tokens; renders n
 		);
 	}
 	assert.equal(String(b.requests[1]![0]), 'https://edge.example/api/printers');
-	assert.equal(String(b.requests[2]![0]), 'https://edge.example/machines/images/camera.jpg');
+	assert.equal(String(b.requests[2]![0]), 'https://edge.example/api/print-jobs');
+	assert.equal(String(b.requests[3]![0]), 'https://edge.example/machines/images/camera.jpg');
 	assert.equal(b.nodes.printers.querySelectorAll('h2')[0]!.textContent, card.Name);
 	assert.equal(b.nodes.printers.querySelectorAll('script').length, 0);
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[0]!.textContent, job.printer);
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[1]!.textContent, 'Stopped');
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[5]!.textContent, job.stop_reason);
 	const img = image(b);
 	assert.equal(img.src, 'blob:test-0');
 	assert.equal(img.hidden, true);
@@ -218,6 +246,7 @@ test('refreshes edge data every 5 seconds but renews credentials at 45 seconds',
 	await b.advance(40000);
 	assert.equal(tokenRequests(b).length, 1);
 	assert.equal(statusRequests(b).length, 9);
+	assert.equal(jobsRequests(b).length, 9);
 	await b.advance(5000);
 	assert.equal(tokenRequests(b).length, 2);
 	assert.equal(statusRequests(b).length, 10);
@@ -228,7 +257,7 @@ test('refreshes edge data every 5 seconds but renews credentials at 45 seconds',
 	assert.equal(statusRequests(b).length, 19);
 });
 
-for (const denied of ['worker', 'status', 'image']) {
+for (const denied of ['worker', 'status', 'jobs', 'image']) {
 	for (const status of [401, 403]) {
 		test(`clears content and stops polling after ${denied} denies access (${status})`, async () => {
 			const b = browser();
@@ -279,7 +308,7 @@ test('starts hidden without polling; pauses all timers and resumes with valid cr
 	assert.equal(b.requests.length, 0);
 	b.visibility(false);
 	await settle();
-	assert.equal(b.requests.length, 3);
+	assert.equal(b.requests.length, 4);
 	b.visibility(true);
 	assert.equal(b.nodes.printers.children.length, 0);
 	assert.equal(b.intervals.size, 0);
@@ -287,7 +316,7 @@ test('starts hidden without polling; pauses all timers and resumes with valid cr
 	await b.advance(10000);
 	b.visibility(false);
 	await settle();
-	assert.equal(b.requests.length, 5);
+	assert.equal(b.requests.length, 7);
 	assert.equal(tokenRequests(b).length, 1);
 	assert.equal(b.intervals.size, 1);
 });
@@ -300,13 +329,13 @@ test('renews before edge fetches when resuming near or after expiry', async () =
 		await b.advance(delay);
 		b.visibility(false);
 		await settle();
-		assert.equal(b.requests[3]![0], '/machines/data');
+		assert.equal(b.requests[4]![0], '/machines/data');
 		assert.equal(tokenRequests(b).length, 2);
 		assert.equal(statusRequests(b).length, 2);
 	}
 });
 
-for (const late of ['worker', 'status', 'image']) {
+for (const late of ['worker', 'status', 'jobs', 'image']) {
 	test(`ignores late ${late} responses after hiding, even after a new refresh begins`, async () => {
 		const b = browser();
 		await settle();
@@ -325,13 +354,21 @@ for (const late of ['worker', 'status', 'image']) {
 		await settle();
 		const created = b.created.length,
 			requests = b.requests.length;
-		finish.resolve(late === 'worker' ? b.data() : late === 'status' ? Response.json([card]) : jpeg());
+		finish.resolve(
+			late === 'worker'
+				? b.data()
+				: late === 'status'
+					? Response.json([card])
+					: late === 'jobs'
+						? Response.json([job])
+						: jpeg(),
+		);
 		await pending;
 		assert.equal(b.created.length, created);
 		assert.equal(b.requests.length, requests);
 		assert.equal(b.nodes['refresh-status'].textContent, '');
 		await b.advance(5000);
-		assert.equal(b.requests.length, requests + 2);
+		assert.equal(b.requests.length, requests + 3);
 	});
 }
 
@@ -343,10 +380,10 @@ test('pagehide clears credentials and timers; pageshow restarts after back-forwa
 	assert.equal(b.intervals.size, 0);
 	assert.equal(b.timeouts.size, 0);
 	await b.advance(120000);
-	assert.equal(b.requests.length, 3);
+	assert.equal(b.requests.length, 4);
 	b.window.dispatchEvent(new Event('pageshow'));
 	await settle();
-	assert.equal(b.requests[3]![0], '/machines/data');
+	assert.equal(b.requests[4]![0], '/machines/data');
 	assert.equal(b.created.length, 2);
 });
 
@@ -441,8 +478,29 @@ test('validates status JSON and image paths before rendering or requesting image
 		await settle();
 		b.respond(async () => Response.json(cards));
 		await b.refresh();
-		assert.equal(b.requests.length, 4);
+		assert.equal(b.requests.length, 6);
 		assert.equal(b.nodes.printers.children.length, 0);
+		assert.match(b.nodes['refresh-status'].textContent, /status unavailable/);
+	}
+});
+
+test('validates job history JSON before rendering it', async () => {
+	const invalid = [
+		{},
+		null,
+		[job, null],
+		[{ ...job, status: 'mystery' }],
+		[{ ...job, stop_reason: 1 }],
+		[{ ...job, started_at: 'not a date' }],
+		[{ ...job, ended_at: 'not a date' }],
+		Array(51).fill(job),
+	];
+	for (const jobs of invalid) {
+		const b = browser();
+		await settle();
+		b.respond(async url => (String(url).endsWith('/api/print-jobs') ? Response.json(jobs) : b.normal(url)));
+		await b.refresh();
+		assert.equal(b.nodes['print-jobs'].children.length, 0);
 		assert.match(b.nodes['refresh-status'].textContent, /status unavailable/);
 	}
 });

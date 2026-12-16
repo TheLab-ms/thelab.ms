@@ -78,12 +78,13 @@ func (e *edge) routes() (http.Handler, http.Handler) {
 	}
 	tunnel.HandleFunc("PUT /api/fobs", e.putFobs)
 	tunnel.HandleFunc("GET /api/printers", e.printers.status)
+	tunnel.HandleFunc("GET /api/print-jobs", e.printJobs)
 	tunnel.HandleFunc("GET /machines/images/{image}", e.printers.snapshot)
 	return lan, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		scope := "edge:api"
-		if r.URL.Path == "/api/printers" || strings.HasPrefix(r.URL.Path, "/machines/images/") {
+		if r.URL.Path == "/api/printers" || r.URL.Path == "/api/print-jobs" || strings.HasPrefix(r.URL.Path, "/machines/images/") {
 			// Browsers read printer data directly with short-lived member tokens.
 			scope = "printers:read"
 			w.Header().Set("Access-Control-Allow-Origin", e.auth.issuer)
@@ -238,6 +239,19 @@ CREATE TABLE IF NOT EXISTS swipes (
   fob INTEGER NOT NULL,
   allowed INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS print_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_serial TEXT NOT NULL,
+  printer_name TEXT NOT NULL,
+  file_name TEXT NOT NULL DEFAULT '',
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  status TEXT NOT NULL,
+  preheat_status TEXT NOT NULL,
+  preheat_started_at INTEGER,
+  stop_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS print_jobs_one_open ON print_jobs(printer_serial) WHERE ended_at IS NULL;
 DROP TABLE IF EXISTS goal;
 DROP TABLE IF EXISTS goal_patch;
 DROP TABLE IF EXISTS kiosk_claims;
@@ -251,6 +265,7 @@ type edge struct {
 	config   []printerConfig
 	csrf     string
 	printers printerSet
+	tracker  *printJobTracker
 	wake     chan struct{}
 	syncMu   sync.Mutex
 	// In memory, so every restart starts out of date and requests a sync.
@@ -294,6 +309,11 @@ func openEdge(dir string, auth *workerAuth) (*edge, error) {
 		db.Close()
 		return nil, fmt.Errorf("open edge database: %w", err)
 	}
+	e.tracker = newPrintJobTracker(db, e.printers.stopJob)
+	e.printers.observe = e.tracker.observe
+	e.tracker.resetOpenPreheat()
+	e.tracker.start()
+	e.tracker.reconcile(e.config)
 	e.printers.replace(e.config)
 	return e, nil
 }
@@ -302,6 +322,9 @@ func (e *edge) close() {
 	e.configMu.Lock()
 	defer e.configMu.Unlock()
 	e.printers.close()
+	if e.tracker != nil {
+		e.tracker.close()
+	}
 	_ = e.db.Close()
 }
 

@@ -39,6 +39,9 @@ type printerConfig struct {
 type printerStatus struct {
 	State     string
 	Remaining int
+	BedTemper float64
+	BedTarget float64
+	File      string
 	UpdatedAt time.Time
 	Error     string
 }
@@ -48,6 +51,7 @@ const statusTimeout = 15 * time.Second
 type printerSet struct {
 	mu       sync.RWMutex
 	printers map[string]*printer
+	observe  func(serial, name string, status printerStatus)
 }
 
 type printer struct {
@@ -59,6 +63,9 @@ type printer struct {
 	data    printerStatus
 	frame   []byte
 	frameAt time.Time
+	client  mqtt.Client
+	nextSeq uint64
+	observe func(serial, name string, status printerStatus)
 	// Tests substitute a child process without requiring FFmpeg or a printer.
 	command func(context.Context, printerConfig) *exec.Cmd
 }
@@ -102,7 +109,7 @@ func (s *printerSet) replace(configs []printerConfig) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		p := &printer{config: config, ctx: ctx, cancel: cancel, data: printerStatus{
+		p := &printer{config: config, ctx: ctx, cancel: cancel, observe: s.observe, data: printerStatus{
 			Remaining: -1,
 		}}
 		s.printers[serial] = p
@@ -115,13 +122,47 @@ func (s *printerSet) replace(configs []printerConfig) {
 
 func (s *printerSet) close() { s.replace(nil) }
 
+func (s *printerSet) stopJob(serial string) error {
+	s.mu.RLock()
+	p := s.printers[serial]
+	s.mu.RUnlock()
+	if p == nil {
+		return fmt.Errorf("printer is not configured")
+	}
+	return p.stopJob()
+}
+
+func stopCommand(sequence uint64) string {
+	return fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"stop","param":""}}`, sequence)
+}
+
+func (p *printer) stopJob() error {
+	p.mu.Lock()
+	client := p.client
+	p.nextSeq++
+	sequence := p.nextSeq
+	p.mu.Unlock()
+	if client == nil {
+		return fmt.Errorf("MQTT is not connected")
+	}
+	payload := stopCommand(sequence)
+	token := client.Publish("device/"+p.config.SerialNumber+"/request", 1, false, payload)
+	return waitMQTT(p.ctx, token)
+}
+
 func (p *printer) report(payload []byte) {
 	var message struct {
 		Print struct {
-			State     *string `json:"gcode_state"`
-			Remaining *int    `json:"mc_remaining_time"`
-			// Progress-only reports also confirm that the cached status is fresh.
-			Percent *int `json:"mc_percent"`
+			State           *string         `json:"gcode_state"`
+			Remaining       *int            `json:"mc_remaining_time"`
+			Percent         *int            `json:"mc_percent"`
+			BedTemper       *float64        `json:"bed_temper"`
+			BedTargetTemper *float64        `json:"bed_target_temper"`
+			GcodeFile       *string         `json:"gcode_file"`
+			SubtaskName     *string         `json:"subtask_name"`
+			Command         *string         `json:"command"`
+			SequenceID      json.RawMessage `json:"sequence_id"`
+			Result          *string         `json:"result"`
 		} `json:"print"`
 	}
 	if json.Unmarshal(payload, &message) != nil {
@@ -129,18 +170,46 @@ func (p *printer) report(payload []byte) {
 		return
 	}
 	report := message.Print
-	if report.State == nil && report.Remaining == nil && report.Percent == nil {
+	if report.Result != nil {
+		p.logf("MQTT command ack command=%v sequence_id=%s result=%q", valueOr(report.Command), report.SequenceID, *report.Result)
+	}
+	if report.State == nil && report.Remaining == nil && report.Percent == nil && report.BedTemper == nil &&
+		report.BedTargetTemper == nil && report.GcodeFile == nil && report.SubtaskName == nil {
 		return
 	}
+	now := time.Now()
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if report.State != nil {
 		p.data.State = *report.State
 	}
 	if report.Remaining != nil {
 		p.data.Remaining = *report.Remaining
 	}
-	p.data.UpdatedAt, p.data.Error = time.Now(), ""
+	if report.BedTemper != nil {
+		p.data.BedTemper = *report.BedTemper
+	}
+	if report.BedTargetTemper != nil {
+		p.data.BedTarget = *report.BedTargetTemper
+	}
+	if report.GcodeFile != nil && *report.GcodeFile != "" {
+		p.data.File = *report.GcodeFile
+	} else if report.SubtaskName != nil && *report.SubtaskName != "" {
+		p.data.File = *report.SubtaskName
+	}
+	p.data.UpdatedAt, p.data.Error = now, ""
+	status := p.data
+	observe := p.observe
+	p.mu.Unlock()
+	if observe != nil {
+		observe(p.config.SerialNumber, p.config.Name, status)
+	}
+}
+
+func valueOr(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 func waitMQTT(ctx context.Context, token mqtt.Token) error {
@@ -203,6 +272,16 @@ func (p *printer) pollConnection() string {
 		p.logf("MQTT connect failed: %v", err)
 		return "MQTT connection failed"
 	}
+	p.mu.Lock()
+	p.client = client
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if p.client == client {
+			p.client = nil
+		}
+		p.mu.Unlock()
+	}()
 	p.logf("MQTT connected; subscribing to reports")
 	if err := waitMQTT(ctx, client.Subscribe("device/"+p.config.SerialNumber+"/report", 0, func(_ mqtt.Client, msg mqtt.Message) {
 		p.report(msg.Payload())
@@ -581,6 +660,7 @@ func (e *edge) storePrinters(ctx context.Context, printers []printerConfig) erro
 	}
 	e.config = printers
 	e.printers.replace(printers)
+	e.tracker.reconcile(printers)
 	return nil
 }
 
