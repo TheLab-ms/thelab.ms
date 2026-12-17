@@ -60,6 +60,7 @@
 	"secrets": {
 		"required": [
 			"AUTH_SECRET",
+			"ATTESTATION_SECRET",
 			"EDGE_JWT_PRIVATE_KEY",
 			"TURNSTILE_SECRET_KEY",
 			"DISCORD_CLIENT_SECRET",

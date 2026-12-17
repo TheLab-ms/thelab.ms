@@ -11,6 +11,7 @@ import { bindFob, edgeJWKS, edgeSyncRequest, kioskClaim, kioskPage, machinesData
 import { signWaiver } from './waiver.tsx';
 import { redeem, redeemPage, walletPage, walletReceipt, walletTopup } from './wallet.tsx';
 import { eventsRequest } from './events.tsx';
+import { memberPage } from './attestation.tsx';
 
 const routes = new Map<string, Handler>(
 	Object.entries({
@@ -20,6 +21,7 @@ const routes = new Map<string, Handler>(
 		'GET /dev/login': devLogin,
 		'POST /logout': logout,
 		'GET /checkout': checkout,
+		'GET /me': memberPage,
 		'GET /wallet': walletPage,
 		'GET /wallet/topup': walletTopup,
 		'GET /wallet/redeem': redeemPage,

@@ -4,7 +4,7 @@
 
 Cloudflare Worker: public site, membership, billing, and D1 database.
 
-- Dev: `npm ci`, `cp .dev.vars.example .dev.vars` and fill it in (`AUTH_SECRET`: `openssl rand -base64 32`; `EDGE_JWT_PRIVATE_KEY`: `openssl genpkey -algorithm ed25519 -outform DER | base64`), then `npm run db:local && npm run dev`
+- Dev: `npm ci`, `cp .dev.vars.example .dev.vars` and fill it in (`AUTH_SECRET` and `ATTESTATION_SECRET`: `openssl rand -base64 32`; `EDGE_JWT_PRIVATE_KEY`: `openssl genpkey -algorithm ed25519 -outform DER | base64`), then `npm run db:local && npm run dev`
 - Test: `npm ci && npm run typecheck && npm test && npm run test:browser`
 - Style: `npm run format` formats with tabs; `npm run format:check` checks formatting. `npm run lint` checks code; `npm run lint:fix` applies safe fixes. Generated files are excluded.
 - Test fixtures may use non-null assertions for values whose presence the test verifies; production code must narrow nullable values.

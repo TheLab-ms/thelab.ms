@@ -17,6 +17,7 @@ export default defineConfig(async () => ({
 					EDGE_URL: '',
 					EDGE_LAN_URL: '',
 					AUTH_SECRET: 'test-only-auth-secret-at-least-32-bytes',
+					ATTESTATION_SECRET: 'test-only-attestation-secret-32-bytes',
 					DISCORD_CLIENT_ID: 'test-client',
 					DISCORD_CLIENT_SECRET: 'test-secret',
 					DISCORD_BOT_TOKEN: 'test-bot',
