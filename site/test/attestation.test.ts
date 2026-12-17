@@ -21,9 +21,9 @@ const addSwipe = (memberID: string, id: string, time: string, allowed: 0 | 1) =>
 		.bind(memberID, JSON.stringify({ id, time, controller: 'door', fob: 1, allowed }), id)
 		.run();
 
-const verify = async (link: string) => {
+const verify = (link: string) => {
 	const url = new URL(link);
-	return (await call(`${url.pathname}${url.search}`)).text();
+	return call(`${url.pathname}${url.search}`);
 };
 
 describe('Membership attestation', () => {
@@ -56,8 +56,9 @@ describe('Membership attestation', () => {
 		const response = await call('/me', { headers: { Cookie: await session(discordID) } });
 		expect(response.status).toBe(200);
 		const html = await response.text();
-		expect(html).toContain('anonymized identifier');
-		expect(html).toContain('does not include your name or contact details');
+		expect(html).toContain(
+			"This link encodes the time you joined the makerspace, the last time you visited, and an anonymized identifier unique to you. It&#39;s mostly useful for voting in elections.",
+		);
 		const link = linkFrom(html);
 		const url = new URL(link);
 		expect(url.pathname).toBe('/me');
@@ -73,10 +74,14 @@ describe('Membership attestation', () => {
 		expect(await verified.text()).toContain('>OK<');
 
 		url.searchParams.set('since', '2026-01-15T11:00:00-06:00');
-		expect(await verify(url.href)).toContain('>Not OK<');
+		const tampered = await verify(url.href);
+		expect(tampered.status).toBe(400);
+		expect(await tampered.text()).toContain('>Not OK<');
 		url.searchParams.set('since', '2026-01-15T12:00:00-06:00');
 		url.searchParams.append('since', '2026-01-15T12:00:00-06:00');
-		expect(await verify(url.href)).toContain('>Not OK<');
+		const duplicated = await verify(url.href);
+		expect(duplicated.status).toBe(400);
+		expect(await duplicated.text()).toContain('>Not OK<');
 	});
 
 	it('uses never when there is no earlier visit and accepts central daylight time', async () => {
@@ -93,7 +98,9 @@ describe('Membership attestation', () => {
 		const url = new URL(link);
 		expect(url.searchParams.get('since')).toBe('2026-07-01T12:00:00-05:00');
 		expect(url.searchParams.get('last_visit')).toBe('never');
-		expect(await verify(link)).toContain('>OK<');
+		const valid = await verify(link);
+		expect(valid.status).toBe(200);
+		expect(await valid.text()).toContain('>OK<');
 	});
 
 	it('starts membership when billing entitlement was last regained, not when the fob changed', async () => {

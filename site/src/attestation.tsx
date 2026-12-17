@@ -186,7 +186,7 @@ async function pseudonym(memberID: string) {
 
 function verifyPage(valid: boolean) {
 	const text = valid ? 'OK' : 'Not OK';
-	return page(text, <p role="status">{text}</p>);
+	return page(text, <p role="status">{text}</p>, { status: valid ? 200 : 400 });
 }
 
 async function issuePage(env: Env, member: Member) {
@@ -210,10 +210,8 @@ async function issuePage(env: Env, member: Member) {
 				<a href={link}>{link}</a>
 			</p>
 			<p class="card-desc">
-				This link contains an anonymized identifier for your membership and two timestamps. It does not include
-				your name or contact details, so it can be shared for voting and similar purposes. The identifier is
-				stable and the link does not expire, so it proves only these facts, not that your membership is still
-				active.
+				This link encodes the time you joined the makerspace, the last time you visited, and an anonymized
+				identifier unique to you. It's mostly useful for voting in elections.
 			</p>
 		</>,
 	);
