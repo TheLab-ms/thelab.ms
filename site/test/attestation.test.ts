@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { Temporal } from '@js-temporal/polyfill';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { centralTimestamp } from '../src/attestation.tsx';
+import { centralTimestamp, verifyAttestation } from '../src/attestation.tsx';
 import { call, insertMember, resetDB, session } from './helpers.ts';
 
 const discordID = '555555555555555555';
@@ -57,7 +57,7 @@ describe('Membership attestation', () => {
 		expect(response.status).toBe(200);
 		const html = await response.text();
 		expect(html).toContain(
-			"This link encodes the time you joined the makerspace, the last time you visited, and an anonymized identifier unique to you. It&#39;s mostly useful for voting in elections.",
+			'This link encodes the time you joined the makerspace, the last time you visited, and an anonymized identifier unique to you. It&#39;s mostly useful for voting in elections.',
 		);
 		const link = linkFrom(html);
 		const url = new URL(link);
@@ -65,6 +65,12 @@ describe('Membership attestation', () => {
 		expect(url.searchParams.get('member')).toMatch(/^[a-f0-9]{32}$/);
 		expect(url.searchParams.get('since')).toBe('2026-01-15T12:00:00-06:00');
 		expect(url.searchParams.get('last_visit')).toBe(centralTimestamp(dayStart - 60));
+		const expires = url.searchParams.get('expires') || '';
+		const expiresAt = Date.parse(expires) / 1000;
+		expect(expiresAt).toBeGreaterThanOrEqual(Math.floor(Date.now() / 1000) + 86400 - 5);
+		expect(expiresAt).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 86400 + 5);
+		expect(await verifyAttestation(env, url.searchParams, expiresAt - 1)).toBe(true);
+		expect(await verifyAttestation(env, url.searchParams, expiresAt)).toBe(false);
 		expect(url.searchParams.get('sig')).toMatch(/^[A-Za-z0-9_-]{43}$/);
 		// Timestamps stay readable instead of being percent-encoded.
 		expect(link).toContain('since=2026-01-15T12:00:00-06:00&');

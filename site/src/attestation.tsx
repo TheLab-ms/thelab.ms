@@ -18,7 +18,7 @@ import { page } from './page.tsx';
 import { EVENT_ZONE } from './recurrence.ts';
 
 const encoder = new TextEncoder();
-const PARAMS = ['last_visit', 'member', 'sig', 'since'];
+const PARAMS = ['expires', 'last_visit', 'member', 'sig', 'since'];
 
 type Entitlement = Pick<Member, 'legacy_billing' | 'non_billable' | 'stripe_subscription_state'>;
 const entitled = (member: Entitlement) =>
@@ -32,12 +32,13 @@ export function centralTimestamp(seconds: number) {
 
 const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/;
 
-function validTimestamp(value: string) {
-	if (!timestampPattern.test(value)) return false;
+function timestampSeconds(value: string) {
+	if (!timestampPattern.test(value)) return null;
 	try {
-		return centralTimestamp(Math.floor(Temporal.Instant.from(value).epochMilliseconds / 1000)) === value;
+		const seconds = Math.floor(Temporal.Instant.from(value).epochMilliseconds / 1000);
+		return centralTimestamp(seconds) === value ? seconds : null;
 	} catch {
-		return false;
+		return null;
 	}
 }
 
@@ -53,28 +54,34 @@ async function attestationKey(env: Env) {
 	);
 }
 
-const signedText = (member: string, since: string, lastVisit: string) =>
-	`thelab-attestation-v1\n${member}\n${since}\n${lastVisit}`;
+const signedText = (member: string, since: string, lastVisit: string, expires: string) =>
+	`thelab-attestation-v2\n${member}\n${since}\n${lastVisit}\n${expires}`;
 
-async function sign(env: Env, member: string, since: string, lastVisit: string) {
+async function sign(env: Env, member: string, since: string, lastVisit: string, expires: string) {
 	const key = await attestationKey(env);
-	return base64url(await crypto.subtle.sign('HMAC', key, encoder.encode(signedText(member, since, lastVisit))));
+	return base64url(
+		await crypto.subtle.sign('HMAC', key, encoder.encode(signedText(member, since, lastVisit, expires))),
+	);
 }
 
 const decodeSignature = (value: string) =>
 	Uint8Array.from(atob(`${value.replaceAll('-', '+').replaceAll('_', '/')}=`), c => c.charCodeAt(0));
 
-export async function verifyAttestation(env: Env, params: URLSearchParams) {
-	// Exactly these four fields, once each. Nothing unsigned may be added.
+export async function verifyAttestation(env: Env, params: URLSearchParams, at = now()) {
+	// Exactly these fields, once each. Nothing unsigned may be added.
 	if ([...params.keys()].sort().join(',') !== PARAMS.join(',')) return false;
 	const member = params.get('member') || '';
 	const since = params.get('since') || '';
 	const lastVisit = params.get('last_visit') || '';
+	const expires = params.get('expires') || '';
 	const signature = params.get('sig') || '';
+	const expiresAt = timestampSeconds(expires);
 	if (
 		!/^[a-f0-9]{32}$/.test(member) ||
-		!validTimestamp(since) ||
-		(lastVisit !== 'never' && !validTimestamp(lastVisit)) ||
+		timestampSeconds(since) === null ||
+		(lastVisit !== 'never' && timestampSeconds(lastVisit) === null) ||
+		expiresAt === null ||
+		expiresAt <= at ||
 		!/^[A-Za-z0-9_-]{43}$/.test(signature)
 	)
 		return false;
@@ -84,7 +91,7 @@ export async function verifyAttestation(env: Env, params: URLSearchParams) {
 			'HMAC',
 			key,
 			decodeSignature(signature),
-			encoder.encode(signedText(member, since, lastVisit)),
+			encoder.encode(signedText(member, since, lastVisit, expires)),
 		);
 	} catch {
 		return false;
@@ -200,9 +207,10 @@ async function issuePage(env: Env, member: Member) {
 	const since = centralTimestamp(await memberSince(env, member));
 	const visit = await lastVisit(env, member.member_id, at);
 	const last = visit === null ? 'never' : centralTimestamp(visit);
-	const sig = await sign(env, id, since, last);
+	const expires = centralTimestamp(at + 86400);
+	const sig = await sign(env, id, since, last, expires);
 	// Values are restricted to URL-safe characters; keep timestamps' colons readable.
-	const link = `${origin(env)}/me?member=${id}&since=${since}&last_visit=${last}&sig=${sig}`;
+	const link = `${origin(env)}/me?member=${id}&since=${since}&last_visit=${last}&expires=${expires}&sig=${sig}`;
 	return page(
 		'Membership attestation',
 		<>
