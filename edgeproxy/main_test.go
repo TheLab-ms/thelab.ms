@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -569,6 +570,34 @@ func TestSyncRequests(t *testing.T) {
 	e.requestSyncIfStale(ctx)
 	if requests.Load() != 3 {
 		t.Fatal("silent edge did not request a sync")
+	}
+
+	// A transport failure must not hide the stale edge for the whole spacing
+	// interval: the next missed tick should retry immediately.
+	e.client.Transport = fakeWorker(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, errors.New("network down")
+	})
+	e.lastPush = time.Time{}
+	e.lastSyncRequest = time.Time{}
+	e.requestSyncIfStale(ctx)
+	if requests.Load() != 4 {
+		t.Fatalf("failed request count: %d", requests.Load())
+	}
+	e.requestSyncIfStale(ctx)
+	if requests.Load() != 5 {
+		t.Fatal("transport failure suppressed the next sync request")
+	}
+	// A 429 is an answer from the Worker and must still enforce the spacing.
+	e.client.Transport = fakeWorker(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return respond(429, ""), nil
+	})
+	e.lastSyncRequest = time.Time{}
+	e.requestSyncIfStale(ctx)
+	e.requestSyncIfStale(ctx)
+	if requests.Load() != 6 {
+		t.Fatalf("rate-limited retry count: %d", requests.Load())
 	}
 }
 

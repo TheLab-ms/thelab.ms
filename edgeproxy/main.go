@@ -582,20 +582,36 @@ func (e *edge) markStale() {
 func (e *edge) requestSyncIfStale(ctx context.Context) {
 	e.syncMu.Lock()
 	due := time.Since(e.lastPush) > syncStale && time.Since(e.lastSyncRequest) >= syncSpace
+	requestedAt := time.Time{}
 	if due {
-		e.lastSyncRequest = time.Now()
+		requestedAt = time.Now()
+		e.lastSyncRequest = requestedAt
 	}
 	e.syncMu.Unlock()
 	if !due {
 		return
 	}
+	// A request that never reached the Worker must not suppress retries for a
+	// full syncSpace interval; leave the spacing in place after any HTTP
+	// response (including 429) so rate limiting is respected.
+	clearAttempt := func() {
+		e.syncMu.Lock()
+		if e.lastSyncRequest.Equal(requestedAt) {
+			e.lastSyncRequest = time.Time{}
+		}
+		e.syncMu.Unlock()
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", e.auth.issuer+"/webhooks/edge/sync", nil)
 	if err != nil {
+		clearAttempt()
 		return
 	}
 	response, err := e.client.Do(req)
 	if err != nil {
-		log.Printf("sync request failed: %v", err)
+		if ctx.Err() == nil {
+			log.Printf("sync request failed: %v", err)
+		}
+		clearAttempt()
 		return
 	}
 	response.Body.Close()
