@@ -773,11 +773,23 @@ func TestPrinterReportTracksBedAndFileAndNotifies(t *testing.T) {
 	}
 	p.report([]byte(`{"print":{"subtask_name":"renamed.gcode"}}`))
 	if got.File != "renamed.gcode" {
-		t.Fatalf("subtask fallback file = %q", got.File)
+		t.Fatalf("subtask file = %q", got.File)
+	}
+	p.report([]byte(`{"print":{"subtask_name":"renamed.gcode","gcode_file":"/data/Metadata/plate_1.gcode"}}`))
+	if got.File != "renamed.gcode" {
+		t.Fatalf("subtask should take priority over gcode file, got %q", got.File)
+	}
+	p.report([]byte(`{"print":{"gcode_file":"/data/Metadata/plate_1.gcode"}}`))
+	if got.File != "renamed.gcode" {
+		t.Fatalf("unchanged gcode file replaced subtask name: %q", got.File)
+	}
+	p.report([]byte(`{"print":{"gcode_file":"next.gcode"}}`))
+	if got.File != "next.gcode" {
+		t.Fatalf("new job without subtask = %q, want gcode file", got.File)
 	}
 	// Command acknowledgements are logged, not treated as status changes.
 	p.report([]byte(`{"print":{"command":"stop","sequence_id":"1","result":"success"}}`))
-	if calls != 2 {
+	if calls != 5 {
 		t.Fatalf("ack changed status: calls=%d", calls)
 	}
 }

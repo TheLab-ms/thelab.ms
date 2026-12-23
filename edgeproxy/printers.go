@@ -59,13 +59,15 @@ type printer struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
-	mu      sync.Mutex
-	data    printerStatus
-	frame   []byte
-	frameAt time.Time
-	client  mqtt.Client
-	nextSeq uint64
-	observe func(serial, name string, status printerStatus)
+	mu          sync.Mutex
+	data        printerStatus
+	fileSubtask string
+	fileGcode   string
+	frame       []byte
+	frameAt     time.Time
+	client      mqtt.Client
+	nextSeq     uint64
+	observe     func(serial, name string, status printerStatus)
 	// Tests substitute a child process without requiring FFmpeg or a printer.
 	command func(context.Context, printerConfig) *exec.Cmd
 }
@@ -192,9 +194,20 @@ func (p *printer) report(payload []byte) {
 		p.data.BedTarget = *report.BedTargetTemper
 	}
 	if report.GcodeFile != nil && *report.GcodeFile != "" {
-		p.data.File = *report.GcodeFile
-	} else if report.SubtaskName != nil && *report.SubtaskName != "" {
-		p.data.File = *report.SubtaskName
+		// A changed gcode file starts a new job; drop the previous subtask name
+		// unless the same report supplies its replacement.
+		if p.fileGcode != "" && p.fileGcode != *report.GcodeFile {
+			p.fileSubtask = ""
+		}
+		p.fileGcode = *report.GcodeFile
+	}
+	if report.SubtaskName != nil && *report.SubtaskName != "" {
+		p.fileSubtask = *report.SubtaskName
+	}
+	if p.fileSubtask != "" {
+		p.data.File = p.fileSubtask
+	} else if p.fileGcode != "" {
+		p.data.File = p.fileGcode
 	}
 	p.data.UpdatedAt, p.data.Error = now, ""
 	status := p.data
