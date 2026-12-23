@@ -10,6 +10,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 mod cache_store;
 mod http;
 mod ota;
+mod reconnect;
 mod sync;
 mod wiegand;
 
@@ -33,6 +34,7 @@ use esp_radio::wifi::{ClientConfig, ModeConfig, WifiController, WifiDevice};
 use heapless::{String as HString, Vec as HVec};
 use static_cell::StaticCell;
 
+use crate::reconnect::{WifiCommand, WifiReconnect, WifiStatus};
 use crate::sync::{AccessEvent, EVENTS};
 use crate::wiegand::{Wiegand, WiegandRead};
 
@@ -197,27 +199,44 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             .with_ssid(SSID.into())
             .with_password(PASSWORD.into()),
     );
+    let mut policy = WifiReconnect::new();
+    let mut reported_connected = false;
     loop {
-        if !controller.is_connected().unwrap_or(false) {
-            log::info!("wifi: connecting to {}", SSID);
-            let _ = controller.stop();
-            Timer::after(Duration::from_millis(100)).await;
-            if let Err(e) = controller
-                .set_config(&config)
-                .and_then(|_| controller.start())
-                .and_then(|_| controller.connect())
-            {
-                log::error!("wifi: {:?}", e);
-            }
-            for _ in 0..100 {
-                if controller.is_connected().unwrap_or(false) {
-                    log::info!("wifi: connected");
-                    break;
-                }
-                Timer::after(Duration::from_millis(200)).await;
-            }
+        let status = WifiStatus {
+            started: controller.is_started().unwrap_or(false),
+            connected: controller.is_connected().unwrap_or(false),
+        };
+        if status.connected && !reported_connected {
+            log::info!("wifi: connected");
         }
-        Timer::after(Duration::from_secs(5)).await;
+        reported_connected = status.connected;
+        let now_ms = Instant::now().as_millis();
+        let step = policy.step(now_ms, status);
+        match step.command {
+            Some(WifiCommand::ConfigureAndStart) => {
+                log::info!("wifi: starting {}", SSID);
+                if let Err(e) = controller
+                    .set_config(&config)
+                    .and_then(|_| controller.start())
+                {
+                    log::error!("wifi: start failed: {:?}", e);
+                }
+            }
+            Some(WifiCommand::Stop) => {
+                log::info!("wifi: stopping before retry");
+                if let Err(e) = controller.stop() {
+                    log::error!("wifi: stop failed: {:?}", e);
+                }
+            }
+            Some(WifiCommand::Connect) => {
+                log::info!("wifi: connecting to {}", SSID);
+                if let Err(e) = controller.connect() {
+                    log::error!("wifi: connect failed: {:?}", e);
+                }
+            }
+            None => {}
+        }
+        Timer::after(Duration::from_millis(step.wait_ms as u64)).await;
     }
 }
 

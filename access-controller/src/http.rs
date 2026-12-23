@@ -185,6 +185,10 @@ async fn send_status_page(socket: &mut TcpSocket<'_>, stack: Stack<'static>) {
     }
 
     let heap = esp_alloc::HEAP.stats();
+    // Read each shared value in its own statement so no mutex guard lives
+    // across another await (or across the formatting arguments below).
+    let fobs_count = FOBS.lock().await.len();
+    let events_count = EVENTS.lock().await.len();
     let mut body: HString<3072> = HString::new();
     let _ = write!(
         body,
@@ -222,8 +226,8 @@ x.onerror=()=>$('otastatus').textContent='upload failed';x.send(f);}};\
         ip = ip,
         host = host,
         port = port,
-        fobs = FOBS.lock().await.len(),
-        events = EVENTS.lock().await.len(),
+        fobs = fobs_count,
+        events = events_count,
         heap_used = heap.current_usage,
         heap_size = heap.size,
         heap_peak = heap.max_usage,

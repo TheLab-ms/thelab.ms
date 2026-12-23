@@ -1,0 +1,9 @@
+[package]
+name = "access-controller-dst"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Isolated host-only test crate. It has no dependencies so the deterministic
+# simulation suite runs without an ESP toolchain or network access.
+[workspace]
