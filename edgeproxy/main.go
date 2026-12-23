@@ -138,17 +138,28 @@ func newWorkerAuth(issuer, audience string) (*workerAuth, error) {
 
 // key downloads the Worker's JWKS on demand: when the cache is old or an
 // unknown key ID appears (for example after rotation), at most once a minute.
+// The network request runs without the lock so slow JWKS fetches do not block
+// verification with cached keys.
 func (a *workerAuth) key(kid string) ed25519.PublicKey {
+	now := time.Now()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if (a.keys[kid] == nil || time.Since(a.fetched) > keyRefresh) && time.Since(a.attempted) >= keyRetry {
-		a.attempted = time.Now()
-		if keys, err := a.download(); err != nil {
+	refresh := (a.keys[kid] == nil || now.Sub(a.fetched) > keyRefresh) && now.Sub(a.attempted) >= keyRetry
+	if refresh {
+		a.attempted = now
+	}
+	a.mu.Unlock()
+	if refresh {
+		keys, err := a.download()
+		a.mu.Lock()
+		if err != nil {
 			log.Printf("Worker JWKS download failed: %v", err)
 		} else {
-			a.keys, a.fetched = keys, a.attempted
+			a.keys, a.fetched = keys, now
 		}
+		a.mu.Unlock()
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if time.Since(a.fetched) > keyMaxAge {
 		return nil
 	}
@@ -164,10 +175,17 @@ func (a *workerAuth) download() (map[string]ed25519.PublicKey, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("JWKS returned %d", response.StatusCode)
 	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 64<<10+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 64<<10 {
+		return nil, errors.New("JWKS response exceeds 64 KiB")
+	}
 	var jwks struct {
 		Keys []struct{ Kid, Kty, Crv, X string }
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&jwks); err != nil {
+	if err := json.Unmarshal(data, &jwks); err != nil {
 		return nil, err
 	}
 	keys := make(map[string]ed25519.PublicKey)
@@ -267,6 +285,7 @@ type edge struct {
 	printers printerSet
 	tracker  *printJobTracker
 	wake     chan struct{}
+	wakeNow  chan struct{} // A fresh fob key can bypass upload backoff.
 	syncMu   sync.Mutex
 	// In memory, so every restart starts out of date and requests a sync.
 	lastPush, lastSyncRequest time.Time
@@ -294,7 +313,7 @@ func openEdge(dir string, auth *workerAuth) (*edge, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	e := &edge{db: db, auth: auth, csrf: rand.Text(), wake: make(chan struct{}, 1), client: &http.Client{
+	e := &edge{db: db, auth: auth, csrf: rand.Text(), wake: make(chan struct{}, 1), wakeNow: make(chan struct{}, 1), client: &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -341,6 +360,13 @@ func readJSON(w http.ResponseWriter, r *http.Request, value any, limit int64) bo
 func storageError(w http.ResponseWriter, err error) {
 	log.Printf("storage: %v", err)
 	http.Error(w, "storage unavailable; retry later", http.StatusInternalServerError)
+}
+
+func closeResponse(response *http.Response) {
+	// Drain a bounded amount so healthy connections can be reused without
+	// letting an unexpected body keep the request alive.
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
+	_ = response.Body.Close()
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -457,7 +483,10 @@ func (e *edge) putFobs(w http.ResponseWriter, r *http.Request) {
 	e.lastPush = time.Now()
 	e.syncMu.Unlock()
 	log.Printf("fob list received revision=%d fobs=%d", *input.Revision, len(input.Fobs))
-	e.wakeSender() // A new key may unblock pending swipes.
+	// A new key may unblock pending swipes, including ones currently paused in
+	// retry backoff.
+	e.wakeSender()
+	e.wakeSenderNow()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -466,11 +495,56 @@ func (e *edge) putFobs(w http.ResponseWriter, r *http.Request) {
 // ────────────────────────────────────────────────────────────────────────
 
 const (
-	swipeRetry = 30 * time.Second
-	syncCheck  = time.Minute
-	syncSpace  = 10 * time.Minute // Matches the Worker's global rate limit.
-	syncStale  = 3 * time.Hour    // Access changes are pushed; silence this long is suspicious.
+	swipeRetry    = 30 * time.Second
+	swipeRetryMax = 10 * time.Minute
+	syncCheck     = time.Minute
+	syncRetry     = 5 * time.Second
+	syncRetryMax  = time.Minute
+	syncSpace     = 10 * time.Minute // Matches the Worker's global rate limit.
+	syncStale     = 3 * time.Hour    // Access changes are pushed; silence this long is suspicious.
 )
+
+func nextBackoff(current, max time.Duration) time.Duration {
+	if current <= 0 {
+		return max
+	}
+	if current >= max || current > max/2 {
+		return max
+	}
+	return current * 2
+}
+
+// retryTimer centralizes one-shot retry scheduling and prevents stale timer
+// ticks from triggering an extra retry.
+type retryTimer struct {
+	timer *time.Timer
+	ch    <-chan time.Time
+}
+
+func (t *retryTimer) set(delay time.Duration) {
+	if t.timer == nil {
+		t.timer = time.NewTimer(delay)
+	} else {
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
+		t.timer.Reset(delay)
+	}
+	t.ch = t.timer.C
+}
+
+func (t *retryTimer) stop() {
+	if t.timer != nil && !t.timer.Stop() {
+		select {
+		case <-t.timer.C:
+		default:
+		}
+	}
+	t.ch = nil
+}
 
 func (e *edge) wakeSender() {
 	select {
@@ -479,24 +553,77 @@ func (e *edge) wakeSender() {
 	}
 }
 
+func (e *edge) wakeSenderNow() {
+	select {
+	case e.wakeNow <- struct{}{}:
+	default:
+	}
+}
+
 func (e *edge) run(ctx context.Context) {
-	retry := time.NewTimer(0)
+	var swipes, syncs retryTimer
 	check := time.NewTicker(syncCheck)
 	defer check.Stop()
-	e.requestSyncIfStale(ctx)
+	defer swipes.stop()
+	defer syncs.stop()
+
+	if e.requestSync(ctx) {
+		syncs.set(syncRetry)
+	}
+	syncBackoff := syncRetry
+	swipeBackoff := swipeRetry
+	swipeWaiting := false
+	swipes.set(0) // Upload anything left from before a restart immediately.
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-check.C:
-			e.requestSyncIfStale(ctx)
+			if e.requestSync(ctx) {
+				syncs.set(syncBackoff)
+				syncBackoff = nextBackoff(syncBackoff, syncRetryMax)
+			} else {
+				syncs.stop()
+				syncBackoff = syncRetry
+			}
+			continue
+		case <-syncs.ch:
+			syncs.stop()
+			if e.requestSync(ctx) {
+				syncs.set(syncBackoff)
+				syncBackoff = nextBackoff(syncBackoff, syncRetryMax)
+			} else {
+				syncBackoff = syncRetry
+			}
+			continue
+		case <-e.wakeNow:
+			// A fresh fob key can make previously rejected swipes succeed.
+			swipeBackoff = swipeRetry
+			swipeWaiting = false
+			swipes.stop()
+			swipes.set(0)
 			continue
 		case <-e.wake:
-		case <-retry.C:
+			if swipeWaiting {
+				continue // New swipes must not bypass an active retry backoff.
+			}
+			swipes.stop()
+		case <-swipes.ch:
+			swipes.stop()
 		}
-		if err := e.uploadSwipes(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("swipe upload failed; retrying in %s: %v", swipeRetry, err)
-			retry.Reset(swipeRetry)
+		if err := e.uploadSwipes(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("swipe upload failed; retrying in %s: %v", swipeBackoff, err)
+			swipeWaiting = true
+			swipes.set(swipeBackoff)
+			swipeBackoff = nextBackoff(swipeBackoff, swipeRetryMax)
+		} else {
+			swipeWaiting = false
+			swipeBackoff = swipeRetry
+			swipes.stop()
 		}
 	}
 }
@@ -538,7 +665,7 @@ func (e *edge) uploadSwipes(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		response.Body.Close()
+		closeResponse(response)
 		if response.StatusCode == http.StatusUnauthorized {
 			e.markStale() // The key changed; a sync delivers the new one.
 		}
@@ -580,6 +707,13 @@ func (e *edge) markStale() {
 // requestSyncIfStale asks the Worker for a push when this edge may have
 // missed one. The request is unauthenticated and rate limited by the Worker.
 func (e *edge) requestSyncIfStale(ctx context.Context) {
+	e.requestSync(ctx)
+}
+
+// requestSync reports whether a transient failure should be retried with
+// backoff. A completed HTTP exchange (including 429) is left to syncSpace so
+// the Worker's rate limit is respected.
+func (e *edge) requestSync(ctx context.Context) bool {
 	e.syncMu.Lock()
 	due := time.Since(e.lastPush) > syncStale && time.Since(e.lastSyncRequest) >= syncSpace
 	requestedAt := time.Time{}
@@ -589,11 +723,10 @@ func (e *edge) requestSyncIfStale(ctx context.Context) {
 	}
 	e.syncMu.Unlock()
 	if !due {
-		return
+		return false
 	}
-	// A request that never reached the Worker must not suppress retries for a
-	// full syncSpace interval; leave the spacing in place after any HTTP
-	// response (including 429) so rate limiting is respected.
+	// A request that never got an answer from the Worker must not suppress
+	// retries for a full syncSpace interval.
 	clearAttempt := func() {
 		e.syncMu.Lock()
 		if e.lastSyncRequest.Equal(requestedAt) {
@@ -604,7 +737,7 @@ func (e *edge) requestSyncIfStale(ctx context.Context) {
 	req, err := http.NewRequestWithContext(ctx, "POST", e.auth.issuer+"/webhooks/edge/sync", nil)
 	if err != nil {
 		clearAttempt()
-		return
+		return ctx.Err() == nil
 	}
 	response, err := e.client.Do(req)
 	if err != nil {
@@ -612,10 +745,17 @@ func (e *edge) requestSyncIfStale(ctx context.Context) {
 			log.Printf("sync request failed: %v", err)
 		}
 		clearAttempt()
-		return
+		return ctx.Err() == nil
 	}
-	response.Body.Close()
+	closeResponse(response)
+	transient := response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooEarly
+	if transient {
+		clearAttempt()
+		log.Printf("sync request failed transiently status=%d", response.StatusCode)
+		return ctx.Err() == nil
+	}
 	log.Printf("sync requested status=%d", response.StatusCode)
+	return false
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -649,12 +789,18 @@ func (e *edge) kiosk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Fob enrollment is temporarily unavailable. Please scan again."}`, http.StatusBadGateway)
 		return
 	}
-	defer response.Body.Close()
+	const maxKioskResponse = 1 << 20
+	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxKioskResponse+1))
+	_ = response.Body.Close()
+	if readErr != nil || len(responseBody) > maxKioskResponse {
+		http.Error(w, `{"error":"Fob enrollment is temporarily unavailable. Please scan again."}`, http.StatusBadGateway)
+		return
+	}
 	for _, name := range []string{"Content-Type", "Cache-Control", "Content-Security-Policy", "Referrer-Policy", "X-Content-Type-Options", "X-Robots-Tag"} {
 		if value := response.Header.Get(name); value != "" {
 			w.Header().Set(name, value)
 		}
 	}
 	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(response.Body, 1<<20))
+	_, _ = w.Write(responseBody)
 }

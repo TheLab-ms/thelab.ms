@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -91,6 +93,42 @@ func TestPreheatStopsOnlyOneExtraJobOnce(t *testing.T) {
 	}
 	if byName["D"].Preheat != preheatHeating {
 		t.Fatalf("D preheat = %q", byName["D"].Preheat)
+	}
+}
+
+func TestStopFailureIsRetried(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	e, _ := newJobTestEdge(t, now)
+	var attempts atomic.Int32
+	firstAttempt := make(chan struct{}, 1)
+	stopped := make(chan string, 1)
+	e.tracker.stop = func(serial string) error {
+		if attempts.Add(1) == 1 {
+			firstAttempt <- struct{}{}
+			return errors.New("printer offline")
+		}
+		stopped <- serial
+		return nil
+	}
+	e.tracker.observe("a", "A", jobSnapshot("a", "IDLE", 25, 0, ""))
+	e.tracker.observe("b", "B", jobSnapshot("b", "IDLE", 25, 0, ""))
+	e.tracker.observe("a", "A", jobSnapshot("a", "RUNNING", 25, 60, "a.gcode"))
+	e.tracker.observe("b", "B", jobSnapshot("b", "RUNNING", 25, 60, "b.gcode"))
+	select {
+	case <-firstAttempt:
+	case <-time.After(time.Second):
+		t.Fatal("initial stop attempt was not issued")
+	}
+	select {
+	case got := <-stopped:
+		if got != "b" {
+			t.Fatalf("retried stop = %q, want b", got)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("failed stop was not retried")
+	}
+	if got := attempts.Load(); got < 2 {
+		t.Fatalf("stop attempts = %d, want at least 2", got)
 	}
 }
 

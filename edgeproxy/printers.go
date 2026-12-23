@@ -46,7 +46,11 @@ type printerStatus struct {
 	Error     string
 }
 
-const statusTimeout = 15 * time.Second
+const (
+	statusTimeout    = 15 * time.Second
+	reconnectInitial = 5 * time.Second
+	reconnectMax     = time.Minute
+)
 
 type printerSet struct {
 	mu       sync.RWMutex
@@ -55,10 +59,10 @@ type printerSet struct {
 }
 
 type printer struct {
-	config  printerConfig
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	config      printerConfig
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 	mu          sync.Mutex
 	data        printerStatus
 	fileSubtask string
@@ -238,20 +242,40 @@ func waitMQTT(ctx context.Context, token mqtt.Token) error {
 	}
 }
 
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (p *printer) poll() {
 	defer p.wg.Done()
+	backoff := reconnectInitial
 	for p.ctx.Err() == nil {
+		started := time.Now()
 		err := p.pollConnection()
 		p.mu.Lock()
 		p.data.Error = err
 		p.mu.Unlock()
-		if p.ctx.Err() == nil {
-			p.logf("%s; retrying MQTT in 5s", err)
-		}
-		select {
-		case <-p.ctx.Done():
+		if p.ctx.Err() != nil {
 			return
-		case <-time.After(5 * time.Second):
+		}
+		delay := backoff
+		if time.Since(started) >= 2*statusTimeout {
+			// A connection that stayed healthy resets the backoff.
+			backoff = reconnectInitial
+			delay = backoff
+		} else {
+			backoff = nextBackoff(backoff, reconnectMax)
+		}
+		p.logf("%s; retrying MQTT in %s", err, delay)
+		if !waitRetry(p.ctx, delay) {
+			return
 		}
 	}
 }
@@ -334,18 +358,27 @@ func ffmpegCommand(ctx context.Context, config printerConfig) *exec.Cmd {
 
 func (p *printer) runCamera() {
 	defer p.wg.Done()
+	backoff := reconnectInitial
 	for p.ctx.Err() == nil {
+		started := time.Now()
 		p.cameraConnection()
 		p.mu.Lock()
 		p.frame, p.frameAt = nil, time.Time{}
 		p.mu.Unlock()
-		if p.ctx.Err() == nil {
-			p.logf("camera disconnected; retrying in 5s")
-		}
-		select {
-		case <-p.ctx.Done():
+		if p.ctx.Err() != nil {
 			return
-		case <-time.After(5 * time.Second):
+		}
+		delay := backoff
+		if time.Since(started) >= cameraTimeout {
+			// A stream that ran for a full timeout interval resets the backoff.
+			backoff = reconnectInitial
+			delay = backoff
+		} else {
+			backoff = nextBackoff(backoff, reconnectMax)
+		}
+		p.logf("camera disconnected; retrying in %s", delay)
+		if !waitRetry(p.ctx, delay) {
+			return
 		}
 	}
 }
@@ -530,6 +563,9 @@ func parsePrinters(data []byte) ([]printerConfig, error) {
 	d.DisallowUnknownFields()
 	if err := d.Decode(&printers); err != nil {
 		return nil, fmt.Errorf("invalid printer JSON: %w", err)
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("invalid printer JSON: unexpected trailing data")
 	}
 	if printers == nil {
 		return nil, fmt.Errorf("expected a printer array")

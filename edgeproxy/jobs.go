@@ -29,6 +29,8 @@ const (
 	warmupReached  = 2.0 // °C from target that counts as reaching it
 	preheatTimeout = 5 * time.Minute
 	jobReapEvery   = 15 * time.Second
+	stopRetry      = 2 * time.Second
+	stopRetryMax   = time.Minute
 	stopReason     = "bed preheat limit"
 )
 
@@ -150,7 +152,8 @@ func (t *printJobTracker) observe(serial, name string, status printerStatus) {
 		return
 	}
 	var stopSerial string
-	err = t.observeTx(tx, serial, name, status, now, &stopSerial)
+	var stopJob int64
+	err = t.observeTxFull(tx, serial, name, status, now, &stopSerial, &stopJob)
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -161,7 +164,7 @@ func (t *printJobTracker) observe(serial, name string, status printerStatus) {
 		return
 	}
 	if stopSerial != "" {
-		go t.sendStop(stopSerial)
+		go t.sendStopJob(stopSerial, stopJob)
 	}
 }
 
@@ -174,6 +177,11 @@ type trackedJob struct {
 }
 
 func (t *printJobTracker) observeTx(tx *sql.Tx, serial, name string, status printerStatus, now time.Time, stopSerial *string) error {
+	var stopJob int64
+	return t.observeTxFull(tx, serial, name, status, now, stopSerial, &stopJob)
+}
+
+func (t *printJobTracker) observeTxFull(tx *sql.Tx, serial, name string, status printerStatus, now time.Time, stopSerial *string, stopJob *int64) error {
 	if _, err := expireHeating(tx, now); err != nil {
 		return err
 	}
@@ -208,7 +216,7 @@ func (t *printJobTracker) observeTx(tx *sql.Tx, serial, name string, status prin
 		if preheat == preheatUntracked {
 			return nil
 		}
-		return t.trackPreheat(tx, &job, serial, status, now, stopSerial)
+		return t.trackPreheatFull(tx, &job, serial, status, now, stopSerial, stopJob)
 	}
 
 	if !active {
@@ -264,10 +272,15 @@ func (t *printJobTracker) observeTx(tx *sql.Tx, serial, name string, status prin
 	if job.preheat == preheatUntracked {
 		return nil
 	}
-	return t.trackPreheat(tx, &job, serial, status, now, stopSerial)
+	return t.trackPreheatFull(tx, &job, serial, status, now, stopSerial, stopJob)
 }
 
 func (t *printJobTracker) trackPreheat(tx *sql.Tx, job *trackedJob, serial string, status printerStatus, now time.Time, stopSerial *string) error {
+	var stopJob int64
+	return t.trackPreheatFull(tx, job, serial, status, now, stopSerial, &stopJob)
+}
+
+func (t *printJobTracker) trackPreheatFull(tx *sql.Tx, job *trackedJob, serial string, status printerStatus, now time.Time, stopSerial *string, stopJob *int64) error {
 	if job.preheat == preheatComplete || job.preheat == preheatTimedOut || job.preheat == preheatStopped {
 		return nil
 	}
@@ -307,15 +320,50 @@ func (t *printJobTracker) trackPreheat(tx *sql.Tx, job *trackedJob, serial strin
 	}
 	job.stopReason = stopReason
 	*stopSerial = serial
+	*stopJob = job.id
 	log.Printf("print jobs: stopping serial=%q job=%d reason=%q", serial, job.id, stopReason)
 	return nil
 }
 
 func (t *printJobTracker) sendStop(serial string) {
+	if t.db != nil {
+		var jobID int64
+		if err := t.db.QueryRow(`SELECT id FROM print_jobs WHERE printer_serial = ? AND ended_at IS NULL AND stop_reason != '' ORDER BY id DESC LIMIT 1`, serial).Scan(&jobID); err == nil {
+			t.sendStopJob(serial, jobID)
+			return
+		}
+	}
 	if err := t.stop(serial); err != nil {
 		log.Printf("print jobs: stop serial=%q failed: %v", serial, err)
 	} else {
 		log.Printf("print jobs: stop serial=%q published", serial)
+	}
+}
+
+func (t *printJobTracker) sendStopJob(serial string, jobID int64) {
+	backoff := stopRetry
+	for {
+		// Never send a delayed stop after this job has ended (a new job may
+		// already be using the printer).
+		var active int
+		err := t.db.QueryRow(`SELECT count(*) FROM print_jobs WHERE id = ? AND printer_serial = ? AND ended_at IS NULL AND stop_reason != ''`,
+			jobID, serial).Scan(&active)
+		if err != nil {
+			log.Printf("print jobs: stop serial=%q job=%d check failed: %v", serial, jobID, err)
+			return
+		}
+		if active == 0 {
+			return
+		}
+		if err := t.stop(serial); err != nil {
+			log.Printf("print jobs: stop serial=%q failed; retrying in %s: %v", serial, backoff, err)
+			timer := time.NewTimer(backoff)
+			<-timer.C
+			backoff = nextBackoff(backoff, stopRetryMax)
+			continue
+		}
+		log.Printf("print jobs: stop serial=%q published", serial)
+		return
 	}
 }
 
