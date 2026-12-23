@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:workers';
+import { Temporal } from '@js-temporal/polyfill';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Member } from '../src/lib.ts';
 import {
@@ -62,7 +63,11 @@ describe('Admin', () => {
 		mockFetch();
 		let response = await call('/admin/events?page=2');
 		expect(response.headers.get('Location')).toBe('/login?next=%2Fadmin%2Fevents%3Fpage%3D2');
+		response = await call('/admin/metrics');
+		expect(response.headers.get('Location')).toBe('/login?next=%2Fadmin%2Fmetrics');
 		response = await call('/admin', { headers: { Cookie: await session(adminID) } });
+		expect(response.status).toBe(403);
+		response = await call('/admin/metrics', { headers: { Cookie: await session(adminID) } });
 		expect(response.status).toBe(403);
 		response = await call('/admin/members/new', post({ email: 'a@example.com' }));
 		expect(response.status).toBe(401);
@@ -106,6 +111,90 @@ describe('Admin', () => {
 		expect(html).toContain('0 registered members</strong>');
 		expect(html).toContain('<td colspan="2" class="admin-empty">No members have registered yet.</td>');
 		expect(await (await get('/admin/events')).text()).toContain('<td colspan="4">No member history found.</td>');
+		const metrics = await (await get('/admin/metrics')).text();
+		expect(metrics).toContain('<title>Metrics | TheLab</title>');
+		expect(metrics).toContain('No members joined or dropped in the last 30 days.');
+	});
+
+	it('renders metrics for visitors, active paying members, and membership changes', async () => {
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		const addSwipe = (memberID: string | null, id: string, created: number, allowed: 0 | 1) =>
+			env.DB.prepare(`INSERT INTO member_events(member_id, created, event_type, details, source_event_id)
+        VALUES (?, ?, 'FobSwipe', ?, ?)`)
+				.bind(
+					memberID,
+					created,
+					JSON.stringify({
+						id,
+						time: new Date(created * 1000).toISOString(),
+						controller: 'door',
+						fob: 1,
+						allowed,
+					}),
+					id,
+				)
+				.run();
+		const tenDaysAgo = nowSeconds - 10 * 86400;
+		const active = await insertMember({
+			name_override: 'Active <Maker>',
+			stripe_subscription_state: 'active',
+			created: tenDaysAgo,
+		});
+		const legacy = await insertMember({ name_override: 'Legacy Maker', legacy_billing: 1, created: tenDaysAgo });
+		await insertMember({
+			name_override: 'Nonbillable Maker',
+			non_billable: 1,
+			stripe_subscription_state: 'active',
+		});
+		await insertMember({ name_override: 'Canceled Maker', stripe_subscription_state: 'canceled' });
+		const dropped = await insertMember({
+			name_override: 'Dropped Maker',
+			stripe_subscription_state: 'active',
+			created: tenDaysAgo,
+		});
+		await env.DB.prepare("UPDATE members SET stripe_subscription_state = 'canceled' WHERE member_id = ?")
+			.bind(dropped.member_id)
+			.run();
+		const droppedAt = nowSeconds - 2 * 86400;
+		await env.DB.prepare(
+			"UPDATE member_events SET created = ? WHERE member_id = ? AND event_type = 'SubscriptionStatusChanged'",
+		)
+			.bind(droppedAt, dropped.member_id)
+			.run();
+		await env.DB.prepare(
+			"UPDATE member_events SET created = ? WHERE member_id = ? AND event_type = 'MemberRegistered'",
+		)
+			.bind(nowSeconds - 5 * 86400, dropped.member_id)
+			.run();
+
+		await addSwipe(active.member_id, 'active-1', nowSeconds, 1);
+		await addSwipe(active.member_id, 'active-2', nowSeconds, 1);
+		await addSwipe(legacy.member_id, 'legacy-1', nowSeconds, 1);
+		await addSwipe(dropped.member_id, 'denied-1', nowSeconds, 0);
+		await addSwipe(null, 'unassigned-1', nowSeconds, 1);
+
+		const html = await (await get('/admin/metrics')).text();
+		const today = Temporal.Instant.fromEpochMilliseconds(nowSeconds * 1000)
+			.toZonedDateTimeISO('America/Chicago')
+			.startOfDay();
+		const todayDate = today.toPlainDate().toString();
+		const earlierDate = today.subtract({ days: 4 }).toPlainDate().toString();
+		expect(html).toContain('<title>Metrics | TheLab</title>');
+		expect(html).toContain(
+			'<span class="admin-metric-label">Visitors today</span><strong class="admin-metric-value">2</strong>',
+		);
+		expect(html).toContain(
+			'<span class="admin-metric-label">Active paying members</span><strong class="admin-metric-value">2</strong>',
+		);
+		expect(html).toContain(
+			'<span class="admin-metric-label">Joined / dropped</span><strong class="admin-metric-value">5 / 1</strong>',
+		);
+		expect(html).toContain(`<th scope="row">${todayDate}</th><td>2</td>`);
+		expect(html).toContain(`<th scope="row">${earlierDate}</th><td>3</td>`);
+		expect(html).toContain(`href="/admin/members/${dropped.member_id}">Dropped Maker</a>`);
+		expect(html).toContain('Subscription Active → Canceled');
+		expect(html).toContain('>Joined</span>');
+		expect(html).toContain('>Dropped</span>');
 	});
 
 	it('escapes editor content and preserves selected, checked, and empty field values', async () => {

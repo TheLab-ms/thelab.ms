@@ -53,7 +53,7 @@ interface GlobalAttributes {
 	class?: Optional<string>;
 	id?: Optional<string>;
 	title?: Optional<string>;
-	role?: Optional<'alert' | 'region' | 'search' | 'status'>;
+	role?: Optional<'alert' | 'img' | 'region' | 'search' | 'status'>;
 	tabindex?: Optional<Numeric>;
 	hidden?: Optional<boolean>;
 	[aria: `aria-${string}`]: Value;
@@ -68,8 +68,10 @@ interface Elements {
 		formaction?: Optional<string>;
 		disabled?: Optional<boolean>;
 	};
+	circle: { cx: Numeric; cy: Numeric; r: Numeric };
 	details: { open?: Optional<boolean> };
 	form: { method: 'get' | 'post'; action: string };
+	g: { transform?: Optional<string> };
 	html: { lang: string };
 	img: { src: string; alt: string; width?: Numeric; height?: Numeric };
 	input: {
@@ -88,12 +90,17 @@ interface Elements {
 		required?: boolean;
 	};
 	label: { for: string };
+	line: { x1: Numeric; y1: Numeric; x2: Numeric; y2: Numeric };
 	link: { rel: 'icon' | 'stylesheet'; href: string };
 	meta: { charset: 'utf-8' } | { name: string; content: string };
 	option: { value: string; selected?: boolean; disabled?: boolean };
+	polyline: { points: string };
+	rect: { x: Numeric; y: Numeric; width: Numeric; height: Numeric; rx?: Optional<Numeric> };
 	script: { src: string; defer?: boolean };
 	select: { name: string; disabled?: boolean; required?: boolean };
+	svg: { viewBox: string };
 	td: { colspan?: Numeric };
+	text: { x: Numeric; y: Numeric; 'text-anchor'?: Optional<'start' | 'middle' | 'end'> };
 	textarea: { name: string; maxlength?: Numeric; rows?: Numeric };
 	th: { scope?: 'col' | 'row' };
 }

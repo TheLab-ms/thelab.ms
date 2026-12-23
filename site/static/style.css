@@ -2399,6 +2399,95 @@ a:focus:not(:focus-visible) {
 	text-align: center;
 }
 
+/* Metrics */
+.admin-metrics-cards {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 1rem;
+	margin: 1.5rem 0;
+}
+.admin-metric-card {
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+	min-width: 0;
+	padding: 1rem 1.1rem;
+	background: var(--color-bg-alt);
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-sm);
+}
+.admin-metric-label {
+	color: var(--color-text-muted);
+	font-size: 0.8rem;
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+}
+.admin-metric-value {
+	color: var(--color-heading);
+	font-size: 1.75rem;
+	line-height: 1.1;
+	font-variant-numeric: tabular-nums;
+}
+.admin-metric-card small {
+	color: var(--color-text-muted);
+	font-size: 0.75rem;
+	line-height: 1.4;
+}
+.admin-chart {
+	display: block;
+	width: 100%;
+	height: auto;
+	margin-top: 0.75rem;
+}
+.admin-chart-grid {
+	stroke: var(--color-border);
+	stroke-width: 1;
+}
+.admin-chart-axis {
+	fill: var(--color-text-muted);
+	font-family: var(--font-body);
+	font-size: 10px;
+}
+.admin-chart-bar {
+	fill: var(--color-accent);
+}
+.admin-chart-bar:hover {
+	fill: var(--color-accent-hover);
+}
+.admin-chart-line {
+	fill: none;
+	stroke: var(--color-accent);
+	stroke-width: 2;
+	stroke-linejoin: round;
+	stroke-linecap: round;
+}
+.admin-chart-point {
+	fill: var(--color-accent);
+	stroke: var(--color-bg-alt);
+	stroke-width: 1;
+}
+.admin-metrics-data {
+	margin-top: 0.75rem;
+}
+.admin-metrics-data summary {
+	cursor: pointer;
+	color: var(--color-text-muted);
+	font-size: 0.85rem;
+}
+.admin-metrics-data-table {
+	margin-top: 0.5rem;
+}
+@media (max-width: 900px) {
+	.admin-metrics-cards {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+@media (max-width: 520px) {
+	.admin-metrics-cards {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+
 /* Editor: common edits alongside a read-only account summary */
 .admin-member-summary {
 	margin: 1rem 0 1.5rem;

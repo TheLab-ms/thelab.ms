@@ -17,7 +17,7 @@ interface PageOptions {
 	dev?: boolean;
 	checkout?: boolean;
 	wide?: boolean;
-	adminSection?: 'members' | 'logs';
+	adminSection?: 'members' | 'logs' | 'metrics';
 	afterCard?: Child;
 }
 
@@ -30,8 +30,14 @@ export function page(title: string, body: Child, options: PageOptions = {}) {
 					TheLab
 				</a>
 				<nav aria-label="Admin navigation">
-					<a href="/admin" aria-current={options.adminSection !== 'logs' ? 'page' : undefined}>
+					<a
+						href="/admin"
+						aria-current={!options.adminSection || options.adminSection === 'members' ? 'page' : undefined}
+					>
 						Members
+					</a>
+					<a href="/admin/metrics" aria-current={options.adminSection === 'metrics' ? 'page' : undefined}>
+						Metrics
 					</a>
 					<a href="/admin/events" aria-current={options.adminSection === 'logs' ? 'page' : undefined}>
 						Logs

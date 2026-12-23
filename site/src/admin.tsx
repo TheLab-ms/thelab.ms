@@ -28,6 +28,7 @@ import { checkoutLink, setDiscordRole, syncDiscordRole, syncMember } from './bil
 import { pushFobs } from './edge.tsx';
 import { adjustWallet } from './wallet.tsx';
 import { devAuth } from './dev.tsx';
+import { metricsPage } from './metrics.tsx';
 
 const PAGE_SIZE = 25;
 const labelDiscount = (value: Discount) =>
@@ -1134,6 +1135,7 @@ export async function adminRequest(request: Request, env: Env) {
 	const path = url.pathname.replace(/\/$/, '');
 	const route = `${request.method} ${path}`;
 	if (route === 'GET /admin') return memberList(url, env);
+	if (route === 'GET /admin/metrics') return metricsPage(env);
 	if (route === 'GET /admin/events') return history(url, env);
 	if (route === 'GET /admin/members/new') return newMemberForm(env);
 	if (route === 'POST /admin/members/new') {
