@@ -17,6 +17,8 @@ jobs:
     name: Build and publish linux/arm64 image
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -26,7 +28,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: edgeproxy
           platforms: linux/arm64
@@ -34,3 +37,56 @@ jobs:
           tags: |
             ghcr.io/thelab-ms/conwayedge:latest
             ghcr.io/thelab-ms/conwayedge:${{ github.sha }}
+
+  deploy:
+    name: Deploy to router
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: edgeproxy-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: T1UTYoXqi311CNTRL-kNTmDbhSaq11CNTRL
+          audience: api.tailscale.com/T1UTYoXqi311CNTRL-kNTmDbhSaq11CNTRL
+          tags: tag:github
+          ping: 10.200.10.1
+      - name: Pin and repull edgeproxy
+        env:
+          ROUTER_SSH_PRIVATE_KEY: ${{ secrets.ROUTER_SSH_PRIVATE_KEY }}
+          IMAGE: ghcr.io/thelab-ms/conwayedge:${{ github.sha }}@${{ needs.image.outputs.digest }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$ROUTER_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          ssh_opts=(-i "$HOME/.ssh/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+          router=(ssh "${ssh_opts[@]}" github@10.200.10.1)
+
+          "${router[@]}" "/container/set [find where name=edgeproxy] remote-image=$IMAGE"
+          "${router[@]}" "/container/repull [find where name=edgeproxy]"
+
+          # repull is asynchronous. Wait for the image to be extracted and the
+          # container to come back up with the requested image.
+          sleep 5
+          for attempt in {1..60}; do
+            if output=$("${router[@]}" ':local c [/container/find where name=edgeproxy]; :if ([:len $c] != 1) do={:error "expected one edgeproxy container"}; :put ("running=" . [:len [/container/find where name=edgeproxy and running]]); :put ("remote-image=" . [/container/get $c remote-image]); :put ("tag=" . [/container/get $c tag])' 2>&1); then
+              echo "$output"
+              if [[ "$output" == *"running=1"* && "$output" == *"remote-image=$IMAGE"* && "$output" == *"tag="*"$REVISION"* ]]; then
+                exit 0
+              fi
+            else
+              echo "$output"
+            fi
+            sleep 5
+          done
+          echo "timed out waiting for edgeproxy to restart" >&2
+          exit 1

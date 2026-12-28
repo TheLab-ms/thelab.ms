@@ -17,7 +17,7 @@ Cloudflare Worker: public site, membership, billing, and D1 database.
 Go service on the LAN router: syncs fobs to door controllers, uploads swipes, serves the kiosk, and monitors printers.
 
 - Test: `go vet ./... && go test -race ./...`
-- Deploy: pushing to `main` publishes `ghcr.io/thelab-ms/conwayedge`; run it with `/data` mounted and `CONWAYEDGE_WORKER_ISSUER`/`CONWAYEDGE_PUBLIC_URL` set.
+- Deploy: pushing to `main` publishes `ghcr.io/thelab-ms/conwayedge`, joins the `thelab.ms` tailnet over GitHub OIDC as `tag:github`, and SSHes to `github@10.200.10.1` to pin the `edgeproxy` container to the build's OCI digest and repull it. The router's `github` user must authorize the public key for the `ROUTER_SSH_PRIVATE_KEY` repository secret and be allowed to manage containers; `tag:github` must be allowed to reach the router on TCP 22. Run it with `/data` mounted and `CONWAYEDGE_WORKER_ISSUER`/`CONWAYEDGE_PUBLIC_URL` set.
 
 ## `access-controller/`
 
