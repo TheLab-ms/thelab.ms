@@ -62,6 +62,7 @@ jobs:
         env:
           ROUTER_SSH_PRIVATE_KEY: ${{ secrets.ROUTER_SSH_PRIVATE_KEY }}
           IMAGE: ghcr.io/thelab-ms/conwayedge:${{ github.sha }}@${{ needs.image.outputs.digest }}
+          REVISION: ${{ github.sha }}
         run: |
           set -euo pipefail
           install -d -m 700 "$HOME/.ssh"
@@ -80,14 +81,32 @@ jobs:
           # new image is downloaded, started, and checked for health.
           seen_logs=$(mktemp)
           trap 'rm -f "$seen_logs"' EXIT
+          streaming=0
+          cutoff=""
+
           stream_logs() {
-            local output line
+            local output line ts
             if ! output=$("${router[@]}" '/container/log/print where container=edgeproxy' 2>&1); then
               return 0
             fi
             while IFS= read -r line; do
               line=${line//$'\r'/}
               if [[ -z "$line" ]]; then
+                continue
+              fi
+              ts=""
+              if [[ "$line" =~ ([0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}) ]]; then
+                ts=${BASH_REMATCH[1]}
+              fi
+              if (( streaming == 0 )); then
+                if [[ "$line" == *"tag:$REVISION"* && -n "$ts" ]]; then
+                  streaming=1
+                  cutoff=$ts
+                else
+                  continue
+                fi
+              fi
+              if [[ -n "$ts" && "$ts" < "$cutoff" ]]; then
                 continue
               fi
               if ! grep -Fxq -- "$line" "$seen_logs"; then
@@ -117,13 +136,6 @@ jobs:
             exit 1
           fi
           wait_stopped || { stream_logs; exit 1; }
-
-          # Stopping flushes the old process's buffered logs; record them now so
-          # only logs from the update and new process are streamed.
-          sleep 1
-          {
-            "${router[@]}" '/container/log/print where container=edgeproxy' 2>&1 || true
-          } | tr -d '\r' > "$seen_logs"
 
           output=$("${router[@]}" "/container/set [find where name=edgeproxy] remote-image=$IMAGE" 2>&1 || true)
           if [[ "$output" == *"failure:"* ]]; then
