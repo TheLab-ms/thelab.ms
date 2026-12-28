@@ -463,6 +463,34 @@ func TestWorkerGeneratedJWT(t *testing.T) {
 	}
 }
 
+func TestHealth(t *testing.T) {
+	e := testEdge(t)
+	lan, cloud := e.routes()
+	w := request(lan, "GET", "/healthz", "")
+	if w.Code != http.StatusOK || w.Body.String() != "ok\n" {
+		t.Fatalf("unexpected health response: %d %q", w.Code, w.Body.String())
+	}
+	for name, want := range map[string]string{
+		"Cache-Control":          "no-store",
+		"Content-Type":           "text/plain; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+	} {
+		if got := w.Header().Get(name); got != want {
+			t.Fatalf("%s header = %q, want %q", name, got, want)
+		}
+	}
+	if w := request(lan, "POST", "/healthz", ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /healthz = %d", w.Code)
+	}
+	if w := request(cloud, "GET", "/healthz", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("tunnel health check exposed: %d", w.Code)
+	}
+	e.close()
+	if w := request(lan, "GET", "/healthz", ""); w.Code != http.StatusServiceUnavailable || w.Body.String() != "storage unavailable\n" {
+		t.Fatalf("unhealthy response: %d %q", w.Code, w.Body.String())
+	}
+}
+
 func TestTunnelRoutes(t *testing.T) {
 	e := testEdge(t)
 	lan, cloud := e.routes()

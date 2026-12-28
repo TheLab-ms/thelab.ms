@@ -68,8 +68,26 @@ func secretEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(x[:], y[:]) == 1
 }
 
+const healthTimeout = 2 * time.Second
+
+func (e *edge) health(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	defer cancel()
+	var ok int
+	if err := e.db.QueryRowContext(ctx, "SELECT 1 FROM printer_config WHERE singleton = 1").Scan(&ok); err != nil {
+		log.Printf("health check failed: %v", err)
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = io.WriteString(w, "ok\n")
+}
+
 func (e *edge) routes() (http.Handler, http.Handler) {
 	lan, tunnel := http.NewServeMux(), http.NewServeMux()
+	lan.HandleFunc("GET /healthz", e.health)
 	lan.HandleFunc("POST /api/fobs", e.controller)
 	lan.HandleFunc("/{$}", e.configure)
 	// Only these exact paths are forwarded with the edge credential.

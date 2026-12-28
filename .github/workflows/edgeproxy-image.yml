@@ -58,11 +58,10 @@ jobs:
           audience: api.tailscale.com/T1UTYoXqi311CNTRL-kNTmDbhSaq11CNTRL
           tags: tag:github
           ping: 10.200.10.1
-      - name: Pin and repull edgeproxy
+      - name: Deploy edgeproxy
         env:
           ROUTER_SSH_PRIVATE_KEY: ${{ secrets.ROUTER_SSH_PRIVATE_KEY }}
           IMAGE: ghcr.io/thelab-ms/conwayedge:${{ github.sha }}@${{ needs.image.outputs.digest }}
-          REVISION: ${{ github.sha }}
         run: |
           set -euo pipefail
           install -d -m 700 "$HOME/.ssh"
@@ -71,22 +70,133 @@ jobs:
           ssh_opts=(-i "$HOME/.ssh/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
           router=(ssh "${ssh_opts[@]}" github@10.200.10.1)
 
-          "${router[@]}" "/container/set [find where name=edgeproxy] remote-image=$IMAGE"
-          "${router[@]}" "/container/repull [find where name=edgeproxy]"
+          if ! "${router[@]}" ':local c [/container/find where name=edgeproxy]; :if ([:len $c] != 1) do={:error "expected one edgeproxy container"}'; then
+            echo "failed to find exactly one edgeproxy container" >&2
+            exit 1
+          fi
 
-          # repull is asynchronous. Wait for the image to be extracted and the
-          # container to come back up with the requested image.
-          sleep 5
-          for attempt in {1..60}; do
-            if output=$("${router[@]}" ':local c [/container/find where name=edgeproxy]; :if ([:len $c] != 1) do={:error "expected one edgeproxy container"}; :put ("running=" . [:len [/container/find where name=edgeproxy and running]]); :put ("remote-image=" . [/container/get $c remote-image]); :put ("tag=" . [/container/get $c tag])' 2>&1); then
-              echo "$output"
-              if [[ "$output" == *"running=1"* && "$output" == *"remote-image=$IMAGE"* && "$output" == *"tag="*"$REVISION"* ]]; then
-                exit 0
+          # RouterOS 7.21 has /container/update but not /container/repull.
+          # Stream the container's log ring buffer into the runner while the
+          # new image is downloaded, started, and checked for health.
+          seen_logs=$(mktemp)
+          trap 'rm -f "$seen_logs"' EXIT
+          stream_logs() {
+            local output line
+            if ! output=$("${router[@]}" '/container/log/print where container=edgeproxy' 2>&1); then
+              return 0
+            fi
+            while IFS= read -r line; do
+              line=${line//$'\r'/}
+              if [[ -z "$line" ]]; then
+                continue
+              fi
+              if ! grep -Fxq -- "$line" "$seen_logs"; then
+                printf '[edgeproxy] %s\n' "$line"
+                printf '%s\n' "$line" >> "$seen_logs"
+              fi
+            done <<< "$output"
+          }
+
+          wait_stopped() {
+            local attempt state
+            for attempt in {1..30}; do
+              if state=$("${router[@]}" ':local c [/container/find where name=edgeproxy]; :if ([:len $c] != 1) do={:error "expected one edgeproxy container"}; :put [:len [/container/find where name=edgeproxy and running]]' 2>&1) &&
+                [[ "$(tr -d '[:space:]' <<< "$state")" == "0" ]]; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "container did not stop" >&2
+            return 1
+          }
+
+          output=$("${router[@]}" '/container/stop [find where name=edgeproxy]' 2>&1 || true)
+          if [[ "$output" == *"failure:"* ]]; then
+            echo "container stop failed: $output" >&2
+            stream_logs
+            exit 1
+          fi
+          wait_stopped || { stream_logs; exit 1; }
+
+          # Stopping flushes the old process's buffered logs; record them now so
+          # only logs from the update and new process are streamed.
+          sleep 1
+          {
+            "${router[@]}" '/container/log/print where container=edgeproxy' 2>&1 || true
+          } | tr -d '\r' > "$seen_logs"
+
+          output=$("${router[@]}" "/container/set [find where name=edgeproxy] remote-image=$IMAGE" 2>&1 || true)
+          if [[ "$output" == *"failure:"* ]]; then
+            echo "container set failed: $output" >&2
+            stream_logs
+            exit 1
+          fi
+          if ! wait_stopped; then
+            stream_logs
+            exit 1
+          fi
+
+          output=$("${router[@]}" "/container/update [find where name=edgeproxy]" 2>&1 || true)
+          if [[ -n "$output" ]]; then
+            echo "$output"
+          fi
+          if [[ "$output" == *"failure:"* ]]; then
+            echo "container update failed" >&2
+            stream_logs
+            exit 1
+          fi
+
+          output=$("${router[@]}" '/container/start [find where name=edgeproxy]' 2>&1 || true)
+          if [[ -n "$output" ]]; then
+            echo "$output"
+          fi
+          if [[ "$output" == *"failure:"* && "$output" != *"already running"* ]]; then
+            echo "container start failed" >&2
+            stream_logs
+            exit 1
+          fi
+
+          state_script=":local c [/container/find where name=edgeproxy]; :if ([:len \$c] != 1) do={:error \"expected one edgeproxy container\"}; :put (\"running=\" . [:len [/container/find where name=edgeproxy and running]]); :if ([/container/get \$c remote-image] = \"$IMAGE\") do={:put \"remote-image-ok=1\"} else={:put \"remote-image-ok=0\"}"
+
+          start=$SECONDS
+          healthy=0
+          last_state=""
+          last_health=""
+          while (( SECONDS - start < 180 )); do
+            stream_logs
+            if output=$("${router[@]}" "$state_script" 2>&1); then
+              last_state=$output
+              if [[ "$output" == *"running=1"* && "$output" == *"remote-image-ok=1"* ]]; then
+                if health=$("${router[@]}" '/container/shell edgeproxy cmd="wget -qO- http://127.0.0.1:80/healthz"' 2>&1) &&
+                  [[ "$(tr -d '[:space:]' <<< "$health")" == "ok" ]]; then
+                  echo "edgeproxy health check passed"
+                  healthy=1
+                  break
+                else
+                  last_health=$health
+                fi
               fi
             else
-              echo "$output"
+              last_state=$output
             fi
-            sleep 5
+            sleep 2
           done
-          echo "timed out waiting for edgeproxy to restart" >&2
-          exit 1
+
+          if (( healthy == 0 )); then
+            stream_logs
+            echo "timed out waiting for edgeproxy to become healthy" >&2
+            if [[ -n "$last_state" ]]; then
+              printf '%s\n' "$last_state" >&2
+            fi
+            if [[ -n "$last_health" ]]; then
+              printf 'last health: %s\n' "$last_health" >&2
+            fi
+            exit 1
+          fi
+
+          # Keep streaming briefly after health passes so startup logs arrive.
+          grace_deadline=$((SECONDS + 5))
+          while (( SECONDS < grace_deadline )); do
+            sleep 1
+            stream_logs
+          done
