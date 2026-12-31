@@ -75,12 +75,6 @@ const localDateTime = (seconds: number) =>
 type StateField = 'non_billable' | 'legacy_billing' | 'stripe_subscription_state';
 type PayState = Pick<Member, 'non_billable' | 'legacy_billing' | 'stripe_subscription_state'>;
 type MembershipEvent = Pick<MemberEvent, 'id' | 'created' | 'member_id' | 'event_type' | 'details'>;
-type JoinedRow = Partial<
-	Pick<Member, 'discord_username' | 'billing_name' | 'name_override' | 'email' | 'waiver_name'>
-> & {
-	created: number;
-	member_id: string | null;
-};
 
 interface Change {
 	id: number;
@@ -152,7 +146,7 @@ function setField(state: PayState, field: StateField, value: string | number | n
 const statusLabel = (value: string | null) =>
 	value ? value.charAt(0).toUpperCase() + value.slice(1).replaceAll('_', ' ') : 'None';
 
-function dropReason(change: Change) {
+function changeReason(change: Change) {
 	if (change.field === 'stripe_subscription_state') {
 		return `Subscription ${statusLabel(typeof change.from === 'string' ? change.from : null)} → ${statusLabel(typeof change.to === 'string' ? change.to : null)}`;
 	}
@@ -316,10 +310,6 @@ export async function metricsPage(env: Env) {
       WHERE created >= ? AND created < ?
         AND event_type IN ('SubscriptionStatusChanged', 'NonBillableChanged', 'LegacyBillingChanged')
       ORDER BY created, id`).bind(days[0]?.start ?? at, dayEnd),
-		env.DB.prepare(`SELECT e.created, e.member_id, m.discord_username, m.billing_name, m.name_override, m.email, m.waiver_name
-      FROM member_events e LEFT JOIN members m ON m.member_id = e.member_id
-      WHERE e.event_type = 'MemberRegistered' AND e.created >= ? AND e.created < ?
-      ORDER BY e.created DESC, e.id DESC`).bind(days[0]?.start ?? at, dayEnd),
 	]);
 	const countAt = (index: number) => {
 		const row = results[index]?.results[0] as { total?: unknown } | undefined;
@@ -337,7 +327,8 @@ export async function metricsPage(env: Env) {
 	}));
 	const members = (results[days.length + months.length]?.results ?? []) as Member[];
 	const events = (results[days.length + months.length + 1]?.results ?? []) as MembershipEvent[];
-	const joined = (results[days.length + months.length + 2]?.results ?? []) as JoinedRow[];
+	const memberByID = new Map(members.map(member => [member.member_id, member]));
+	const windowStart = days[0]?.start ?? at;
 
 	const states = new Map<string, PayState>();
 	for (const member of members) {
@@ -358,6 +349,21 @@ export async function metricsPage(env: Env) {
 		if (!state) continue;
 		if (fieldValue(state, change.field) === change.to) setField(state, change.field, change.from);
 	}
+	const joined: Entry[] = [];
+	// Members who start out paying (e.g. legacy billing) never have a status
+	// change, so their registration is the join.
+	for (const member of members) {
+		const state = states.get(member.member_id);
+		if (member.created >= windowStart && member.created < dayEnd && state && pays(state)) {
+			joined.push({
+				created: member.created,
+				kind: 'Joined',
+				member_id: member.member_id,
+				member: memberName(member),
+				details: 'Membership registered.',
+			});
+		}
+	}
 	const dropped: Change[] = [];
 	let changeIndex = 0;
 	const activePoints: Point[] = [];
@@ -370,6 +376,15 @@ export async function metricsPage(env: Env) {
 			if (!state) continue;
 			const wasPaying = pays(state);
 			setField(state, change.field, change.to);
+			const member = memberByID.get(change.member_id);
+			if (!wasPaying && pays(state) && member)
+				joined.push({
+					created: change.created,
+					kind: 'Joined',
+					member_id: change.member_id,
+					member: memberName(member),
+					details: changeReason(change),
+				});
 			if (wasPaying && !pays(state)) dropped.push(change);
 		}
 		let active = 0;
@@ -381,15 +396,9 @@ export async function metricsPage(env: Env) {
 	}
 
 	const entries: Entry[] = [
-		...joined.map(row => ({
-			created: row.created,
-			kind: 'Joined' as const,
-			member_id: row.member_id,
-			member: row.member_id ? memberName(row) : 'Deleted member',
-			details: 'Membership registered.',
-		})),
+		...joined,
 		...dropped.flatMap(change => {
-			const member = members.find(candidate => candidate.member_id === change.member_id);
+			const member = memberByID.get(change.member_id);
 			return member
 				? [
 						{
@@ -397,14 +406,14 @@ export async function metricsPage(env: Env) {
 							kind: 'Dropped' as const,
 							member_id: change.member_id,
 							member: memberName(member),
-							details: dropReason(change),
+							details: changeReason(change),
 						},
 					]
 				: [];
 		}),
 	].toSorted((a, b) => b.created - a.created);
-	const joinedCount = entries.filter(entry => entry.kind === 'Joined').length;
-	const droppedCount = entries.length - joinedCount;
+	const joinedCount = joined.length;
+	const droppedCount = dropped.length;
 	const todayVisitors = dailyPoints.at(-1)?.value ?? 0;
 	const monthVisitors = monthlyPoints.at(-1)?.value ?? 0;
 	const activeCount = activePoints.at(-1)?.value ?? 0;

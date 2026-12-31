@@ -187,7 +187,7 @@ describe('Admin', () => {
 			'<span class="admin-metric-label">Active paying members</span><strong class="admin-metric-value">2</strong>',
 		);
 		expect(html).toContain(
-			'<span class="admin-metric-label">Joined / dropped</span><strong class="admin-metric-value">5 / 1</strong>',
+			'<span class="admin-metric-label">Joined / dropped</span><strong class="admin-metric-value">3 / 1</strong>',
 		);
 		expect(html).toContain(`<th scope="row">${todayDate}</th><td>2</td>`);
 		expect(html).toContain(`<th scope="row">${earlierDate}</th><td>3</td>`);
