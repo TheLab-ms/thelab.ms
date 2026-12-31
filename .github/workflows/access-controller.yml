@@ -1,0 +1,42 @@
+name: Access controller firmware
+
+on:
+  push:
+    paths:
+      - 'access-controller/**'
+  pull_request:
+    paths:
+      - 'access-controller/**'
+  schedule:
+    # Nightly at 06:17 UTC, away from the busy start of the hour.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test ESP32 firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: access-controller
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.6
+        with:
+          buildtargets: esp32
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: access-controller
+          shared-key: esp32-firmware
+        env:
+          RUSTUP_TOOLCHAIN: esp
+      - name: Build release firmware
+        env:
+          CONWAY_SSID: ci
+          CONWAY_PASSWORD: ci
+          CONWAY_HOST: 192.0.2.1
+        run: cargo +esp build --locked --release

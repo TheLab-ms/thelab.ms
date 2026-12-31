@@ -1,18 +1,23 @@
-name: Site release
+name: Site
 
 on:
   push:
-    branches: [main]
     paths:
       - 'site/**'
+  pull_request:
+    paths:
+      - 'site/**'
+  schedule:
+    # Nightly at 06:17 UTC, away from the busy start of the hour.
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build release
+  test:
+    name: Test site
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -40,8 +45,8 @@ jobs:
 
   deploy:
     name: Deploy to Cloudflare
-    needs: build
-    if: github.ref == 'refs/heads/main'
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     concurrency:

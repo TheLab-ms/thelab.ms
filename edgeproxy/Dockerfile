@@ -1,4 +1,4 @@
-# Built for RouterOS (linux/arm64) by .github/workflows/edgeproxy-image.yml.
+# Built for RouterOS (linux/arm64) by .github/workflows/edgeproxy.yml.
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
