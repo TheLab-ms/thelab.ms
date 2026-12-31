@@ -303,10 +303,10 @@ type edge struct {
 	printers printerSet
 	tracker  *printJobTracker
 	wake     chan struct{}
-	wakeNow  chan struct{} // A fresh fob key can bypass upload backoff.
 	syncMu   sync.Mutex
 	// In memory, so every restart starts out of date and requests a sync.
 	lastPush, lastSyncRequest time.Time
+	swipeRetryNow             bool // A fresh fob key can bypass upload backoff.
 }
 
 func openEdge(dir string, auth *workerAuth) (*edge, error) {
@@ -331,7 +331,7 @@ func openEdge(dir string, auth *workerAuth) (*edge, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	e := &edge{db: db, auth: auth, csrf: rand.Text(), wake: make(chan struct{}, 1), wakeNow: make(chan struct{}, 1), client: &http.Client{
+	e := &edge{db: db, auth: auth, csrf: rand.Text(), wake: make(chan struct{}, 1), client: &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -503,7 +503,6 @@ func (e *edge) putFobs(w http.ResponseWriter, r *http.Request) {
 	log.Printf("fob list received revision=%d fobs=%d", *input.Revision, len(input.Fobs))
 	// A new key may unblock pending swipes, including ones currently paused in
 	// retry backoff.
-	e.wakeSender()
 	e.wakeSenderNow()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -572,10 +571,10 @@ func (e *edge) wakeSender() {
 }
 
 func (e *edge) wakeSenderNow() {
-	select {
-	case e.wakeNow <- struct{}{}:
-	default:
-	}
+	e.syncMu.Lock()
+	e.swipeRetryNow = true
+	e.syncMu.Unlock()
+	e.wakeSender()
 }
 
 func (e *edge) run(ctx context.Context) {
@@ -615,20 +614,25 @@ func (e *edge) run(ctx context.Context) {
 				syncBackoff = syncRetry
 			}
 			continue
-		case <-e.wakeNow:
-			// A fresh fob key can make previously rejected swipes succeed.
-			swipeBackoff = swipeRetry
-			swipeWaiting = false
-			swipes.stop()
-			swipes.set(0)
-			continue
 		case <-e.wake:
-			if swipeWaiting {
+			e.syncMu.Lock()
+			retryNow := e.swipeRetryNow
+			e.syncMu.Unlock()
+			if swipeWaiting && !retryNow {
 				continue // New swipes must not bypass an active retry backoff.
 			}
 			swipes.stop()
 		case <-swipes.ch:
 			swipes.stop()
+		}
+		e.syncMu.Lock()
+		retryNow := e.swipeRetryNow
+		e.swipeRetryNow = false
+		e.syncMu.Unlock()
+		if retryNow {
+			// A fresh fob key can make previously rejected swipes succeed.
+			swipeBackoff = swipeRetry
+			swipeWaiting = false
 		}
 		if err := e.uploadSwipes(ctx); err != nil {
 			if ctx.Err() != nil {
