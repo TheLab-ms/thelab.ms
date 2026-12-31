@@ -2,7 +2,7 @@
 // page; requests that match no asset reach these routes.
 import { h, Fragment } from './html.ts';
 import { page } from './page.tsx';
-import { HttpError, json, logError, origin, type Handler } from './lib.ts';
+import { HttpError, json, logError, now, origin, type Handler } from './lib.ts';
 import { adminRequest } from './admin.tsx';
 import { callback, login, logout } from './auth.ts';
 import { loginLinkPage } from './login-link.tsx';
@@ -46,6 +46,10 @@ const jsonPaths = ['/machines/data', '/events/data', '/kiosk/claims', '/webhooks
 const crossOriginPaths = ['/kiosk/claims', '/webhooks/'];
 
 export default {
+	// Kept so any stale schedule fails soft rather than erroring before it is cleared.
+	async scheduled(_controller: ScheduledController, env: Env) {
+		await env.DB.prepare('DELETE FROM member_login_links WHERE expires <= ?').bind(now()).run();
+	},
 	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
 		const url = new URL(request.url);
 		const path = url.pathname;

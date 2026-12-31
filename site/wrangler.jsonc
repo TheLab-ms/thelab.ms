@@ -34,6 +34,11 @@
 			"database_id": "3e4bca68-f6db-4ef5-8e92-c80a38f02aa1"
 		}
 	],
+	// No scheduled work remains. The explicit empty list clears legacy triggers
+	// on deploy; omitting `triggers` leaves existing Cloudflare schedules active.
+	"triggers": {
+		"crons": []
+	},
 	// Durable Object history; no classes remain.
 	"migrations": [
 		{
