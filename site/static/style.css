@@ -2622,9 +2622,28 @@ a:focus:not(:focus-visible) {
 	border-color: #7a3b3b;
 	border-left-color: #f28b82;
 }
+.admin-login-result {
+	display: grid;
+	grid-template-columns: minmax(0, 260px) minmax(0, 1fr);
+	align-items: start;
+	gap: 1.5rem;
+	margin: 1.5rem 0;
+}
+.admin-login-qr {
+	max-width: 260px;
+	padding: 1rem;
+	background: #fff;
+	border-radius: var(--radius-sm);
+}
+.admin-login-qr svg {
+	display: block;
+	width: 100%;
+	height: auto;
+}
 
 @media (max-width: 800px) {
-	.admin-editor-layout {
+	.admin-editor-layout,
+	.admin-login-result {
 		grid-template-columns: minmax(0, 1fr);
 		gap: 0.75rem;
 	}

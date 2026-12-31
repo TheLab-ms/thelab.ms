@@ -8,6 +8,7 @@ import type {
 	CalendarSchedule,
 	Member,
 	MemberEvent,
+	MemberLoginLink,
 	WalletEntry,
 } from '../src/lib.ts';
 import { resetDB } from './helpers.ts';
@@ -52,6 +53,15 @@ const tables = {
 		details: 'NOT NULL TEXT',
 		source_event_id: 'NULL TEXT',
 	} satisfies Columns<MemberEvent>,
+	member_login_links: {
+		token_hash: 'NOT NULL TEXT',
+		member_id: 'NOT NULL TEXT',
+		discord_user_id: 'NOT NULL TEXT',
+		created_by: 'NOT NULL TEXT',
+		created: 'NOT NULL INTEGER',
+		expires: 'NOT NULL INTEGER',
+		used_at: 'NULL INTEGER',
+	} satisfies Columns<MemberLoginLink>,
 	wallet_entries: {
 		entry_id: 'NOT NULL INTEGER',
 		member_id: 'NULL TEXT',

@@ -5,6 +5,7 @@ import { page } from './page.tsx';
 import { HttpError, json, logError, origin, type Handler } from './lib.ts';
 import { adminRequest } from './admin.tsx';
 import { callback, login, logout } from './auth.ts';
+import { loginLinkPage, loginLinkSignIn } from './login-link.tsx';
 import { devAuth, devLogin } from './dev.tsx';
 import { checkout, stripeWebhook } from './billing.ts';
 import { bindFob, edgeJWKS, edgeSyncRequest, kioskClaim, kioskPage, machinesData, swipeWebhook } from './edge.tsx';
@@ -18,6 +19,8 @@ const routes = new Map<string, Handler>(
 		'GET /.well-known/edge-jwks.json': edgeJWKS,
 		'GET /login': (request, env) => (devAuth(env) ? devLogin(request, env) : login(request, env)),
 		'GET /login/callback': callback,
+		'GET /login/link': loginLinkPage,
+		'POST /login/link': loginLinkSignIn,
 		'GET /dev/login': devLogin,
 		'POST /logout': logout,
 		'GET /checkout': checkout,

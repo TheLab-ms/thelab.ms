@@ -103,6 +103,16 @@ export interface MemberEvent {
 	source_event_id: string | null;
 }
 
+export interface MemberLoginLink {
+	token_hash: string;
+	member_id: string;
+	discord_user_id: string;
+	created_by: string;
+	created: number;
+	expires: number;
+	used_at: number | null;
+}
+
 export interface WalletEntry {
 	entry_id: number;
 	member_id: string | null;

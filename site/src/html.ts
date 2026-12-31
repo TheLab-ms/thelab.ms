@@ -94,11 +94,12 @@ interface Elements {
 	link: { rel: 'icon' | 'stylesheet'; href: string };
 	meta: { charset: 'utf-8' } | { name: string; content: string };
 	option: { value: string; selected?: boolean; disabled?: boolean };
+	path: { d: string };
 	polyline: { points: string };
 	rect: { x: Numeric; y: Numeric; width: Numeric; height: Numeric; rx?: Optional<Numeric> };
 	script: { src: string; defer?: boolean };
 	select: { name: string; disabled?: boolean; required?: boolean };
-	svg: { viewBox: string };
+	svg: { viewBox: string; 'shape-rendering'?: Optional<'crispEdges'> };
 	td: { colspan?: Numeric };
 	text: { x: Numeric; y: Numeric; 'text-anchor'?: Optional<'start' | 'middle' | 'end'> };
 	textarea: { name: string; maxlength?: Numeric; rows?: Numeric };

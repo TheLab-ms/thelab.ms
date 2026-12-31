@@ -29,6 +29,7 @@ import { pushFobs } from './edge.tsx';
 import { adjustWallet } from './wallet.tsx';
 import { devAuth } from './dev.tsx';
 import { metricsPage } from './metrics.tsx';
+import { adminLoginLink } from './login-link.tsx';
 
 const PAGE_SIZE = 25;
 const labelDiscount = (value: Discount) =>
@@ -510,6 +511,8 @@ function eventDetails(event: MemberEvent) {
 	const type = event.event_type;
 	if (type === 'MemberRegistered') return 'Membership registered.';
 	if (type === 'NotesUpdated') return 'Internal notes updated.';
+	if (type === 'LoginLinkCreated') return 'One-time sign-in link generated.';
+	if (type === 'LoginLinkUsed') return 'Signed in with a one-time link.';
 	const details: Partial<Record<string, unknown>> = JSON.parse(event.details);
 	if (type === 'ConwayEvent') return `${details.event}: ${details.details}`;
 	if (type === 'FobSwipe')
@@ -1075,6 +1078,30 @@ async function editor(
 			<noscript>
 				<p class="admin-help">Enable JavaScript to delete a member with confirmation.</p>
 			</noscript>
+			<section class="card admin-section" aria-labelledby="member-sign-in">
+				<h2 id="member-sign-in">Member sign-in</h2>
+				{member.discord_user_id ? (
+					<>
+						<p>
+							Generate a short-lived link and QR code so this member can sign in without their Discord
+							credentials.
+						</p>
+						<form method="post" action={`${path}/login-link`} class="admin-form">
+							<div class="admin-actions">
+								<button class="btn btn-outline" type="submit">
+									Generate login link
+								</button>
+							</div>
+						</form>
+						<p class="admin-help">
+							The link works once for 15 minutes. It signs the member into the website only and does not
+							grant admin access.
+						</p>
+					</>
+				) : (
+					<p class="admin-help">Link a Discord account before generating a sign-in link.</p>
+				)}
+			</section>
 			<section class="card admin-section" aria-labelledby="wallet-admin">
 				<h2 id="wallet-admin">Wallet</h2>
 				<p>
@@ -1147,7 +1174,9 @@ export async function adminRequest(request: Request, env: Env) {
 			return newMemberForm(env, form, error.message, error.status);
 		}
 	}
-	const match = path.match(/^\/admin\/members\/([a-f0-9]{32})(\/events|\/checkout|\/sync|\/delete|\/wallet)?$/);
+	const match = path.match(
+		/^\/admin\/members\/([a-f0-9]{32})(\/events|\/checkout|\/sync|\/delete|\/wallet|\/login-link)?$/,
+	);
 	if (!match) throw new HttpError(404, 'Admin page not found.');
 	// The family primary is shown by an identifier familyPrimary() resolves, preferring the unique member email.
 	const member = await env.DB.prepare(
@@ -1237,6 +1266,7 @@ export async function adminRequest(request: Request, env: Env) {
 			return redisplay({ message: error.message, status: error.status });
 		}
 	}
+	if (action === 'POST /login-link') return adminLoginLink(env, member, session.sub);
 	if (action === 'POST /wallet') {
 		const form = await readForm(request);
 		try {
