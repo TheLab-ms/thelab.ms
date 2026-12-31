@@ -19,7 +19,7 @@ describe('Member login links', () => {
 	});
 	afterEach(() => vi.restoreAllMocks());
 
-	it('renders a QR link, shows a confirmation page, and signs in once without admin access', async () => {
+	it('renders a QR link and signs in once straight to checkout without admin access', async () => {
 		const member = await insertMember({
 			discord_user_id: memberDiscordID,
 			name_override: 'Maker <One>',
@@ -46,24 +46,14 @@ describe('Member login links', () => {
 			await env.DB.prepare('SELECT token_hash FROM member_login_links').first<{ token_hash: string }>(),
 		).not.toEqual({ token_hash: token });
 
-		const adminPreview = await call(`/login/link?token=${token}`, { headers: { Cookie: cookie } });
-		expect(adminPreview.status).toBe(200);
-		expect(await adminPreview.text()).toContain('end that admin session');
-		expect(await count('SELECT COUNT(*) AS n FROM member_login_links WHERE used_at IS NULL')).toBe(1);
-
-		const confirmation = await call(`/login/link?token=${token}`);
-		expect(confirmation.status).toBe(200);
-		expect(confirmation.headers.getSetCookie()).toEqual([]);
-		expect(await confirmation.text()).toContain('Sign in as <strong>Maker &lt;One&gt;</strong>');
-		expect(await count('SELECT COUNT(*) AS n FROM member_login_links WHERE used_at IS NULL')).toBe(1);
-
-		const signIn = await call('/login/link', post({ token }));
+		const signIn = await call(`/login/link?token=${token}`);
 		expect(signIn.status).toBe(303);
-		expect(signIn.headers.get('Location')).toBe('/me');
+		expect(signIn.headers.get('Location')).toBe('/checkout');
 		const cookies = signIn.headers.getSetCookie();
 		expect(cookies).toHaveLength(1);
 		expect(cookies[0]).toMatch(/^thelab_session=.*; Path=\/; HttpOnly; SameSite=Lax; Max-Age=86400; Secure$/);
 		const memberCookie = cookies[0]!.split(';')[0]!;
+		expect(await count('SELECT COUNT(*) AS n FROM member_login_links WHERE used_at IS NULL')).toBe(0);
 		expect((await call(`/admin/members/${member.member_id}`, { headers: { Cookie: memberCookie } })).status).toBe(
 			403,
 		);
@@ -72,10 +62,9 @@ describe('Member login links', () => {
 		expect(await count("SELECT COUNT(*) AS n FROM member_events WHERE event_type = 'LoginLinkUsed'")).toBe(1);
 
 		quiet();
-		const reused = await call('/login/link', post({ token }));
+		const reused = await call(`/login/link?token=${token}`);
 		expect(reused.status).toBe(400);
 		expect(reused.headers.getSetCookie()).toEqual([]);
-		expect((await call(`/login/link?token=${token}`)).status).toBe(400);
 	});
 
 	it('revokes the previous link when another is generated and rejects expired links', async () => {
@@ -84,12 +73,11 @@ describe('Member login links', () => {
 		const second = await generate(member.member_id);
 		quiet();
 		expect((await call(`/login/link?token=${first.token}`)).status).toBe(400);
-		expect((await call(`/login/link?token=${second.token}`)).status).toBe(200);
+		expect((await call(`/login/link?token=${second.token}`)).status).toBe(303);
 		await env.DB.prepare('UPDATE member_login_links SET expires = unixepoch() - 1 WHERE member_id = ?')
 			.bind(member.member_id)
 			.run();
 		expect((await call(`/login/link?token=${second.token}`)).status).toBe(400);
-		expect((await call('/login/link', post({ token: second.token }))).status).toBe(400);
 	});
 
 	it('rejects links after the Discord account changes or the member is deleted', async () => {
@@ -100,7 +88,6 @@ describe('Member login links', () => {
 			.run();
 		quiet();
 		expect((await call(`/login/link?token=${changed.token}`)).status).toBe(400);
-		expect((await call('/login/link', post({ token: changed.token }))).status).toBe(400);
 
 		const deleted = await insertMember({ discord_user_id: '666666666666666666' });
 		const link = await generate(deleted.member_id);

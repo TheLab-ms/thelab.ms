@@ -11,8 +11,6 @@ import {
 	now,
 	origin,
 	randomToken,
-	readForm,
-	readSession,
 	redirect,
 	sessionCookie,
 	type Member,
@@ -31,11 +29,6 @@ const invalidLink = () =>
 	new HttpError(400, 'This sign-in link is invalid or has expired. Ask an admin for a new one.');
 
 const expiryText = (value: number) => `${new Date(value * 1000).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
-
-type LinkMember = Pick<
-	Member,
-	'member_id' | 'name_override' | 'billing_name' | 'discord_username' | 'waiver_name' | 'email'
-> & { discord_user_id: string };
 
 async function createLoginLink(env: Env, member: Member, adminID: string) {
 	if (!member.discord_user_id) throw new HttpError(400, 'This member has no linked Discord account to sign in with.');
@@ -115,71 +108,25 @@ export async function adminLoginLink(env: Env, member: Member, adminID: string) 
 	);
 }
 
+// Scanning the QR code or opening the link signs the member in immediately
+// and sends them to checkout; the token is consumed on first use.
 export async function loginLinkPage(request: Request, env: Env) {
 	const token = new URL(request.url).searchParams.get('token') || '';
 	if (!TOKEN_PATTERN.test(token)) throw invalidLink();
 	const at = now();
-	const target = await env.DB.prepare(`SELECT m.member_id, m.discord_user_id, m.name_override, m.billing_name,
-      m.discord_username, m.waiver_name, m.email, l.expires
-    FROM member_login_links AS l JOIN members AS m ON m.member_id = l.member_id
-    WHERE l.token_hash = ? AND l.used_at IS NULL AND l.expires > ? AND m.discord_user_id = l.discord_user_id`)
-		.bind(await tokenHash(token), at)
-		.first<LinkMember & { expires: number }>();
-	if (!target) throw invalidLink();
-	const current = await readSession(request, env);
-	const warning = current?.admin
-		? 'You are signed in as an admin. Continuing will end that admin session and sign this browser in as this member.'
-		: current && current.sub !== target.discord_user_id
-			? 'You are signed in as another member. Continuing will replace that session.'
-			: '';
-	const name = memberName(target);
-	return page(
-		'Sign in to TheLab',
-		<>
-			<p>
-				Sign in as <strong>{name}</strong>.
-			</p>
-			{warning && (
-				<p class="card-desc">
-					<strong>Heads up:</strong> {warning}
-				</p>
-			)}
-			<form method="post" action="/login/link">
-				<input type="hidden" name="token" value={token} />
-				<div class="membership-actions">
-					<button class="btn btn-primary" type="submit">
-						Sign in as {name}
-					</button>
-				</div>
-			</form>
-			<p class="card-desc">
-				This link works once and expires at {expiryText(target.expires)}. Only continue if this link was shared
-				with you by an admin.
-			</p>
-		</>,
-	);
-}
-
-export async function loginLinkSignIn(request: Request, env: Env) {
-	const form = await readForm(request);
-	const token = form.token || '';
-	if (!TOKEN_PATTERN.test(token)) throw invalidLink();
-	const at = now();
 	const link = await env.DB.prepare(`UPDATE member_login_links SET used_at = ?
     WHERE token_hash = ? AND used_at IS NULL AND expires > ?
+      AND EXISTS (SELECT 1 FROM members AS m
+        WHERE m.member_id = member_login_links.member_id
+          AND m.discord_user_id = member_login_links.discord_user_id)
     RETURNING member_id, discord_user_id`)
 		.bind(at, await tokenHash(token), at)
 		.first<{ member_id: string; discord_user_id: string }>();
 	if (!link) throw invalidLink();
-	const member = await env.DB.prepare(`SELECT member_id, discord_user_id, name_override, billing_name,
-      discord_username, waiver_name, email FROM members WHERE member_id = ? AND discord_user_id = ?`)
-		.bind(link.member_id, link.discord_user_id)
-		.first<LinkMember>();
-	if (!member) throw invalidLink();
 	await env.DB.prepare(`INSERT INTO member_events (member_id, event_type) VALUES (?, 'LoginLinkUsed')`)
-		.bind(member.member_id)
+		.bind(link.member_id)
 		.run();
-	const response = redirect('/me');
-	response.headers.append('Set-Cookie', await sessionCookie(env, member.discord_user_id, false));
+	const response = redirect('/checkout');
+	response.headers.append('Set-Cookie', await sessionCookie(env, link.discord_user_id, false));
 	return response;
 }
