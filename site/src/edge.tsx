@@ -66,8 +66,8 @@ async function signingKey(env: Env): Promise<SigningKey> {
 	}
 }
 
-// Fob pushes and sync use the edge API scope; printer dashboards read status for one member.
-type EdgeGrant = { scope: 'edge:api' } | { scope: 'printers:read'; memberID: string };
+// Fob pushes and sync use the edge API scope; printer dashboards act for one member.
+type EdgeGrant = { scope: 'edge:api' } | { scope: 'printers:read'; memberID: string; discordUsername: string };
 
 export async function edgeToken(env: Env, grant: EdgeGrant = { scope: 'edge:api' }) {
 	const { key, publicKey } = await signingKey(env);
@@ -77,6 +77,7 @@ export async function edgeToken(env: Env, grant: EdgeGrant = { scope: 'edge:api'
 		aud: env.EDGE_URL,
 		sub: grant.scope === 'printers:read' ? grant.memberID : 'edge-sync',
 		scope: grant.scope,
+		...(grant.scope === 'printers:read' ? { discord_username: grant.discordUsername } : {}),
 		iat: issued,
 		exp: issued + 60,
 	})}`;
@@ -343,13 +344,17 @@ export async function machinesData(request: Request, env: Env) {
 	const member = await memberQuery(
 		env,
 		await readSession(request, env),
-		`member_id, COALESCE(${memberAccessSQL}, 0) AS printer_access`,
-	).first<{ member_id: string; printer_access: number }>();
+		`member_id, discord_username, COALESCE(${memberAccessSQL}, 0) AS printer_access`,
+	).first<{ member_id: string; discord_username: string; printer_access: number }>();
 	if (!member) throw new HttpError(401, 'Sign in to view the printers.');
 	if (!member.printer_access)
 		throw new HttpError(403, 'An active membership with access eligibility is required to view the printers.');
 	return json({
 		edge: edgeOrigin(env),
-		token: await edgeToken(env, { scope: 'printers:read', memberID: member.member_id }),
+		token: await edgeToken(env, {
+			scope: 'printers:read',
+			memberID: member.member_id,
+			discordUsername: member.discord_username,
+		}),
 	});
 }

@@ -82,6 +82,7 @@ func testWorkerClaims() map[string]any {
 func printerClaims() map[string]any {
 	claims := testWorkerClaims()
 	claims["sub"], claims["scope"] = strings.Repeat("a", 32), "printers:read"
+	claims["discord_username"] = "maker"
 	return claims
 }
 
@@ -503,6 +504,8 @@ func TestTunnelRoutes(t *testing.T) {
 		{"GET", "/api/printers", "", 401}, {"GET", "/api/printers", edgeToken, 401}, {"GET", "/api/printers", printerToken, 200},
 		{"GET", "/machines/images/missing.jpg", edgeToken, 401}, {"GET", "/machines/images/missing.jpg", printerToken, 404},
 		{"POST", "/api/printers", printerToken, 405}, {"GET", "/api/goal", edgeToken, 404}, {"GET", "/api/goal", printerToken, 401},
+		{"POST", "/api/print-jobs/1/cancel", "", 401}, {"POST", "/api/print-jobs/1/cancel", edgeToken, 401},
+		{"POST", "/api/print-jobs/1/cancel", printerToken, 400}, {"GET", "/api/print-jobs/1/cancel", printerToken, 405},
 		{"GET", "/api/kiosk/claim", edgeToken, 404}, {"POST", "/api/fobs", edgeToken, 405}, {"GET", "/", edgeToken, 404},
 		{"GET", "/kiosk", edgeToken, 404},
 	} {
@@ -522,6 +525,16 @@ func TestTunnelRoutes(t *testing.T) {
 			t.Fatal("printer denial unreadable by the dashboard")
 		}
 	}
+	cancel := "/api/print-jobs/7/cancel"
+	if w := request(cloud, "OPTIONS", cancel, "", "Origin", "https://thelab.example", "Access-Control-Request-Method", "POST", "Access-Control-Request-Headers", "authorization, content-type"); w.Code != 204 ||
+		w.Header().Get("Access-Control-Allow-Origin") != "https://thelab.example" ||
+		w.Header().Get("Access-Control-Allow-Headers") != "Authorization, Content-Type" ||
+		w.Header().Get("Access-Control-Allow-Methods") != "POST" {
+		t.Fatalf("cancel preflight: %d %v", w.Code, w.Header())
+	}
+	if w := request(cloud, "POST", cancel, "{}", "Authorization", "Bearer x"); w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "https://thelab.example" {
+		t.Fatal("cancellation denial unreadable by the dashboard")
+	}
 	if w := request(cloud, "OPTIONS", "/api/fobs", ""); w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("Worker API allows cross-origin access")
 	}
@@ -532,6 +545,9 @@ func TestTunnelRoutes(t *testing.T) {
 	}
 	if w := request(lan, "PUT", "/api/fobs", "{}"); w.Code != 405 {
 		t.Fatal("fob push exposed on LAN")
+	}
+	if w := request(lan, "POST", cancel, "{}"); w.Code != 404 && w.Code != 405 {
+		t.Fatalf("print cancellation exposed on LAN: %d", w.Code)
 	}
 }
 
@@ -913,5 +929,47 @@ func TestStorageFailures(t *testing.T) {
 	db.Close()
 	if _, err := openEdge(dir, testAuth()); err == nil {
 		t.Fatal("corrupt printer configuration accepted")
+	}
+}
+
+func TestLegacyPrintJobsSchemaIsMigrated(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "edge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE print_jobs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		printer_serial TEXT NOT NULL,
+		printer_name TEXT NOT NULL,
+		file_name TEXT NOT NULL DEFAULT '',
+		started_at INTEGER NOT NULL,
+		ended_at INTEGER,
+		status TEXT NOT NULL,
+		preheat_status TEXT NOT NULL,
+		preheat_started_at INTEGER,
+		stop_reason TEXT NOT NULL DEFAULT ''
+	);
+	INSERT INTO print_jobs (printer_serial, printer_name, file_name, started_at, ended_at, status, preheat_status, stop_reason)
+	VALUES ('a', 'Alpha', 'old.gcode', 1, 2, 'stopped', 'stopped', 'bed preheat limit')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		e, err := openEdge(dir, testAuth())
+		if err != nil {
+			t.Fatalf("open attempt %d: %v", attempt, err)
+		}
+		jobs, err := e.tracker.recent(10)
+		if err != nil {
+			e.close()
+			t.Fatal(err)
+		}
+		if len(jobs) != 1 || jobs[0].CancelledByID != "" || jobs[0].CancelledByDiscord != "" || jobs[0].StopReason != stopReason {
+			e.close()
+			t.Fatalf("attempt %d jobs = %+v", attempt, jobs)
+		}
+		e.close()
 	}
 }

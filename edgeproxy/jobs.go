@@ -6,9 +6,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,24 +27,27 @@ const (
 	preheatTimedOut  = "timed_out"
 	preheatStopped   = "stopped"
 
-	warmupGap      = 5.0 // °C below target before a bed is considered warming
-	warmupReached  = 2.0 // °C from target that counts as reaching it
-	preheatTimeout = 5 * time.Minute
-	jobReapEvery   = 15 * time.Second
-	stopRetry      = 2 * time.Second
-	stopRetryMax   = time.Minute
-	stopReason     = "bed preheat limit"
+	warmupGap       = 5.0 // °C below target before a bed is considered warming
+	warmupReached   = 2.0 // °C from target that counts as reaching it
+	preheatTimeout  = 5 * time.Minute
+	jobReapEvery    = 15 * time.Second
+	stopRetry       = 2 * time.Second
+	stopRetryMax    = time.Minute
+	stopReason      = "bed preheat limit"
+	maxCancelReason = 500
 )
 
 type printJob struct {
-	ID          int64      `json:"id"`
-	PrinterName string     `json:"printer"`
-	FileName    string     `json:"file"`
-	Status      string     `json:"status"`
-	Preheat     string     `json:"preheat"`
-	StartedAt   time.Time  `json:"started_at"`
-	EndedAt     *time.Time `json:"ended_at"`
-	StopReason  string     `json:"stop_reason"`
+	ID                 int64      `json:"id"`
+	PrinterName        string     `json:"printer"`
+	FileName           string     `json:"file"`
+	Status             string     `json:"status"`
+	Preheat            string     `json:"preheat"`
+	StartedAt          time.Time  `json:"started_at"`
+	EndedAt            *time.Time `json:"ended_at"`
+	StopReason         string     `json:"stop_reason"`
+	CancelledByID      string     `json:"cancelled_by_id"`
+	CancelledByDiscord string     `json:"cancelled_by_discord"`
 }
 
 // printJobTracker owns the persisted job state and the single initial-warm-up
@@ -367,6 +372,63 @@ func (t *printJobTracker) sendStopJob(serial string, jobID int64) {
 	}
 }
 
+var (
+	errJobNotFound = errors.New("print job not found")
+	errJobEnded    = errors.New("print job already ended")
+	errJobStopping = errors.New("print job already stopping")
+)
+
+func (t *printJobTracker) cancel(jobID int64, reason, memberID, discord string) error {
+	t.mu.Lock()
+	tx, err := t.db.Begin()
+	if err != nil {
+		t.mu.Unlock()
+		return err
+	}
+	defer tx.Rollback()
+	var serial string
+	var ended sql.NullInt64
+	var stopReason string
+	err = tx.QueryRow(`SELECT printer_serial, ended_at, stop_reason FROM print_jobs WHERE id = ?`, jobID).
+		Scan(&serial, &ended, &stopReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		t.mu.Unlock()
+		return errJobNotFound
+	}
+	if err != nil {
+		t.mu.Unlock()
+		return err
+	}
+	if ended.Valid {
+		t.mu.Unlock()
+		return errJobEnded
+	}
+	if stopReason != "" {
+		t.mu.Unlock()
+		return errJobStopping
+	}
+	result, err := tx.Exec(`UPDATE print_jobs SET stop_reason = ?, cancelled_by_id = ?, cancelled_by_discord = ?
+		WHERE id = ? AND ended_at IS NULL AND stop_reason = ''`, reason, memberID, discord, jobID)
+	if err == nil {
+		var changed int64
+		changed, err = result.RowsAffected()
+		if err == nil && changed != 1 {
+			err = errJobStopping
+		}
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	_ = tx.Rollback()
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	log.Printf("print jobs: cancelling serial=%q job=%d member=%q discord=%q reason=%q", serial, jobID, memberID, discord, reason)
+	go t.sendStopJob(serial, jobID)
+	return nil
+}
+
 // reconcile closes records for printers that are no longer configured.
 func (t *printJobTracker) reconcile(configs []printerConfig) {
 	keep := make(map[string]bool, len(configs))
@@ -423,7 +485,8 @@ func (t *printJobTracker) reconcile(configs []printerConfig) {
 
 func (t *printJobTracker) recent(limit int) ([]printJob, error) {
 	rows, err := t.db.Query(`SELECT id, printer_name, file_name, status, preheat_status,
-		started_at, ended_at, stop_reason FROM print_jobs ORDER BY id DESC LIMIT ?`, limit)
+		started_at, ended_at, stop_reason, cancelled_by_id, cancelled_by_discord
+		FROM print_jobs ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +497,7 @@ func (t *printJobTracker) recent(limit int) ([]printJob, error) {
 		var started int64
 		var ended sql.NullInt64
 		if err := rows.Scan(&job.ID, &job.PrinterName, &job.FileName, &job.Status, &job.Preheat,
-			&started, &ended, &job.StopReason); err != nil {
+			&started, &ended, &job.StopReason, &job.CancelledByID, &job.CancelledByDiscord); err != nil {
 			return nil, err
 		}
 		job.StartedAt = time.Unix(0, started).UTC()
@@ -455,4 +518,46 @@ func (e *edge) printJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(jobs)
+}
+
+type cancelPrintJobRequest struct {
+	Reason string `json:"reason"`
+}
+
+func validMemberClaim(value string, max int) bool {
+	return value != "" && utf8.RuneCountInString(value) <= max && !strings.ContainsAny(value, "\x00\r\n")
+}
+
+func (e *edge) cancelPrintJob(w http.ResponseWriter, r *http.Request) {
+	claims, ok := requestClaims(r)
+	memberID := strings.TrimSpace(claims.Sub)
+	discord := strings.TrimSpace(claims.DiscordUsername)
+	if !ok || !validMemberClaim(memberID, 128) || !validMemberClaim(discord, 128) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	jobID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || jobID <= 0 {
+		http.Error(w, "invalid print job id", http.StatusBadRequest)
+		return
+	}
+	var body cancelPrintJobRequest
+	if !readJSON(w, r, &body, 4096) {
+		return
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" || utf8.RuneCountInString(reason) > maxCancelReason || strings.ContainsRune(reason, 0) {
+		http.Error(w, "reason is required (maximum 500 characters)", http.StatusBadRequest)
+		return
+	}
+	switch err := e.tracker.cancel(jobID, reason, memberID, discord); {
+	case err == nil:
+		w.WriteHeader(http.StatusAccepted)
+	case errors.Is(err, errJobNotFound):
+		http.Error(w, errJobNotFound.Error(), http.StatusNotFound)
+	case errors.Is(err, errJobEnded), errors.Is(err, errJobStopping):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		storageError(w, err)
+	}
 }

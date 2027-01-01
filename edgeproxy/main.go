@@ -97,27 +97,35 @@ func (e *edge) routes() (http.Handler, http.Handler) {
 	tunnel.HandleFunc("PUT /api/fobs", e.putFobs)
 	tunnel.HandleFunc("GET /api/printers", e.printers.status)
 	tunnel.HandleFunc("GET /api/print-jobs", e.printJobs)
+	tunnel.HandleFunc("POST /api/print-jobs/{id}/cancel", e.cancelPrintJob)
 	tunnel.HandleFunc("GET /machines/images/{image}", e.printers.snapshot)
 	return lan, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		scope := "edge:api"
-		if r.URL.Path == "/api/printers" || r.URL.Path == "/api/print-jobs" || strings.HasPrefix(r.URL.Path, "/machines/images/") {
-			// Browsers read printer data directly with short-lived member tokens.
+		methods, headers := "", ""
+		cancel := printJobCancelPath(r.URL.Path)
+		if r.URL.Path == "/api/printers" || r.URL.Path == "/api/print-jobs" || cancel || strings.HasPrefix(r.URL.Path, "/machines/images/") {
+			// Browsers read printer data and request cancellations directly with short-lived member tokens.
 			scope = "printers:read"
+			methods, headers = "GET", "Authorization"
+			if cancel {
+				methods, headers = "POST", "Authorization, Content-Type"
+			}
 			w.Header().Set("Access-Control-Allow-Origin", e.auth.issuer)
 			if r.Method == http.MethodOptions {
-				w.Header().Set("Access-Control-Allow-Methods", "GET")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+				w.Header().Set("Access-Control-Allow-Methods", methods)
+				w.Header().Set("Access-Control-Allow-Headers", headers)
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 		}
-		if !e.auth.verify(r, scope) {
+		claims, ok := e.auth.verifyClaims(r, scope)
+		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		tunnel.ServeHTTP(w, r)
+		tunnel.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), workerClaimsKey{}, claims)))
 	})
 }
 
@@ -216,31 +224,56 @@ func (a *workerAuth) download() (map[string]ed25519.PublicKey, error) {
 	return keys, nil
 }
 
-// verify accepts only a Worker-signed EdDSA JWT for this edge, with the given
-// scope and a lifetime of at most 60 seconds.
-func (a *workerAuth) verify(r *http.Request, scope string) bool {
+type workerClaims struct {
+	Iss, Aud, Sub, Scope string
+	DiscordUsername      string `json:"discord_username"`
+	Iat, Exp             int64
+}
+
+type workerClaimsKey struct{}
+
+func requestClaims(r *http.Request) (workerClaims, bool) {
+	claims, ok := r.Context().Value(workerClaimsKey{}).(workerClaims)
+	return claims, ok
+}
+
+func printJobCancelPath(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/print-jobs/")
+	if !ok {
+		return false
+	}
+	job, ok := strings.CutSuffix(rest, "/cancel")
+	return ok && job != "" && !strings.Contains(job, "/")
+}
+
+// verifyClaims accepts only a Worker-signed EdDSA JWT for this edge, with the
+// given scope and a lifetime of at most 60 seconds.
+func (a *workerAuth) verifyClaims(r *http.Request, scope string) (workerClaims, bool) {
+	var claims workerClaims
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	parts := strings.Split(token, ".")
 	if !ok || len(token) > 4096 || len(parts) != 3 {
-		return false
+		return claims, false
 	}
 	var header struct{ Alg, Kid string }
-	var claims struct {
-		Iss, Aud, Scope string
-		Iat, Exp        int64
-	}
 	if decodeSegment(parts[0], &header) != nil || header.Alg != "EdDSA" {
-		return false
+		return claims, false
 	}
 	key := a.key(header.Kid)
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if key == nil || err != nil || !ed25519.Verify(key, []byte(parts[0]+"."+parts[1]), signature) || decodeSegment(parts[1], &claims) != nil {
-		return false
+		return claims, false
 	}
 	now := clock().Unix()
 	// Allow five seconds of clock skew for issue time; expiry stays strict.
-	return claims.Iss == a.issuer && claims.Aud == a.audience && claims.Scope == scope &&
+	valid := claims.Iss == a.issuer && claims.Aud == a.audience && claims.Scope == scope &&
 		claims.Iat <= now+5 && claims.Exp > now && claims.Exp-claims.Iat <= 60
+	return claims, valid
+}
+
+func (a *workerAuth) verify(r *http.Request, scope string) bool {
+	_, ok := a.verifyClaims(r, scope)
+	return ok
 }
 
 func decodeSegment(segment string, value any) error {
@@ -285,13 +318,52 @@ CREATE TABLE IF NOT EXISTS print_jobs (
   status TEXT NOT NULL,
   preheat_status TEXT NOT NULL,
   preheat_started_at INTEGER,
-  stop_reason TEXT NOT NULL DEFAULT ''
+  stop_reason TEXT NOT NULL DEFAULT '',
+  cancelled_by_id TEXT NOT NULL DEFAULT '',
+  cancelled_by_discord TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS print_jobs_one_open ON print_jobs(printer_serial) WHERE ended_at IS NULL;
 DROP TABLE IF EXISTS goal;
 DROP TABLE IF EXISTS goal_patch;
 DROP TABLE IF EXISTS kiosk_claims;
 `
+
+func migratePrintJobs(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(print_jobs)")
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, kind string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"cancelled_by_id", "TEXT NOT NULL DEFAULT ''"},
+		{"cancelled_by_discord", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if columns[column.name] {
+			continue
+		}
+		if _, err := db.Exec("ALTER TABLE print_jobs ADD COLUMN " + column.name + " " + column.definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type edge struct {
 	db       *sql.DB
@@ -337,6 +409,9 @@ func openEdge(dir string, auth *workerAuth) (*edge, error) {
 	}}
 	var data []byte
 	if _, err = db.Exec(schema); err == nil {
+		err = migratePrintJobs(db)
+	}
+	if err == nil {
 		err = db.QueryRow("SELECT config FROM printer_config").Scan(&data)
 	}
 	if err == nil {

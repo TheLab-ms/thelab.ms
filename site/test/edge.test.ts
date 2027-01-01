@@ -10,6 +10,7 @@ interface Claims {
 	aud: string;
 	sub: string;
 	scope: string;
+	discord_username?: string;
 	iat: number;
 	exp: number;
 }
@@ -424,6 +425,7 @@ describe('Printer access', () => {
 	beforeEach(async () => {
 		row = await insertMember({
 			discord_user_id: discordID,
+			discord_username: 'Maker',
 			stripe_subscription_state: 'active',
 			legacy_waiver_signed: 1,
 		});
@@ -441,6 +443,7 @@ describe('Printer access', () => {
 		expect(claims).toMatchObject({
 			sub: row.member_id,
 			scope: 'printers:read',
+			discord_username: 'Maker',
 			iss: env.SITE_URL,
 			aud: edgeEnv.EDGE_URL,
 		});

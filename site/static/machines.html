@@ -25,6 +25,19 @@
       <div id="print-jobs"></div>
     </section>
   </main>
+  <dialog id="cancel-dialog" class="cancel-dialog" aria-labelledby="cancel-title">
+    <form id="cancel-form" class="cancel-form" novalidate>
+      <h2 id="cancel-title">Cancel print</h2>
+      <p id="cancel-detail" class="cancel-detail"></p>
+      <label for="cancel-reason">Reason for canceling (required)</label>
+      <textarea id="cancel-reason" name="reason" rows="3" maxlength="500" required></textarea>
+      <p id="cancel-error" class="cancel-error" role="alert" hidden></p>
+      <div class="cancel-actions">
+        <button id="cancel-dismiss" class="btn btn-outline" type="button">Keep printing</button>
+        <button id="cancel-submit" class="btn btn-danger" type="submit">Cancel print</button>
+      </div>
+    </form>
+  </dialog>
   <footer class="footer"><a href="/">thelab.ms</a><p class="footer-tagline">Everyone's Makerspace</p></footer>
 </body>
 </html>

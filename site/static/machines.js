@@ -1,15 +1,25 @@
-// Member sessions stay on the Worker. Short-lived, read-only tokens authorize
-// direct edge fetches; neither tokens nor image bytes pass through image URLs.
+// Member sessions stay on the Worker. Short-lived member tokens authorize direct
+// edge fetches and print cancellation; neither tokens nor image bytes pass through image URLs.
 /** @typedef {{ edge: string, token: string, expires: number, renew: number }} Access */
 /** @typedef {{ controller: AbortController, timeout?: ReturnType<typeof setTimeout> }} Operation */
 /** @typedef {{ Name: string, Status: string, Remaining: string, Updated: string, Image: string, Unavailable: boolean }} Card */
-/** @typedef {{ id: number, printer: string, file: string, status: string, preheat: string, stop_reason: string, started_at: string, ended_at: string | null }} Job */
+/** @typedef {{ id: number, printer: string, file: string, status: string, preheat: string, stop_reason: string, cancelled_by_id: string, cancelled_by_discord: string, started_at: string, ended_at: string | null }} Job */
 
 const statusLine = /** @type {HTMLElement} */ (document.getElementById('refresh-status'));
 const printers = /** @type {HTMLElement} */ (document.getElementById('printers'));
 const jobs = /** @type {HTMLElement} */ (document.getElementById('print-jobs'));
+const cancelDialog = /** @type {HTMLDialogElement} */ (document.getElementById('cancel-dialog'));
+const cancelForm = /** @type {HTMLFormElement} */ (document.getElementById('cancel-form'));
+const cancelDetail = /** @type {HTMLElement} */ (document.getElementById('cancel-detail'));
+const cancelReason = /** @type {HTMLTextAreaElement} */ (document.getElementById('cancel-reason'));
+const cancelError = /** @type {HTMLElement} */ (document.getElementById('cancel-error'));
+const cancelDismiss = /** @type {HTMLButtonElement} */ (document.getElementById('cancel-dismiss'));
+const cancelSubmit = /** @type {HTMLButtonElement} */ (document.getElementById('cancel-submit'));
 let stopped = false,
-	suspended = false;
+	suspended = false,
+	cancelling = false;
+/** @type {Job | undefined} */
+let cancelJob;
 /** @type {Operation | undefined} */
 let current;
 /** @type {ReturnType<typeof setInterval> | undefined} */
@@ -33,6 +43,7 @@ function clearImages() {
 function denyAccess() {
 	stopped = true;
 	access = undefined;
+	if (cancelDialog.open) closeCancel();
 	pause();
 	statusLine.textContent = 'Printer access ended. Sign in again or check your membership eligibility.';
 	/** @type {HTMLElement} */ (document.getElementById('access-help')).hidden = false;
@@ -73,6 +84,140 @@ function resume() {
 	if (access && Date.now() >= access.expires) access = undefined;
 	if (access) expiryTimer = setTimeout(expire, access.expires - Date.now());
 	refresh();
+}
+
+/** @param {string} message */
+function setCancelError(message) {
+	cancelError.textContent = message;
+	cancelError.hidden = !message;
+}
+
+function closeCancel() {
+	cancelJob = undefined;
+	setCancelError('');
+	if (cancelDialog.open) cancelDialog.close();
+	else cancelDialog.open = false;
+}
+
+/** @param {Job} job */
+function openCancel(job) {
+	if (stopped || suspended || cancelling) return;
+	cancelJob = job;
+	cancelDetail.textContent = `Cancel ${job.file || 'this print'} on ${job.printer}?`;
+	cancelReason.value = '';
+	setCancelError('');
+	if (typeof cancelDialog.showModal === 'function') cancelDialog.showModal();
+	else cancelDialog.open = true;
+	cancelReason.focus();
+}
+
+async function fetchAccess() {
+	const started = Date.now();
+	const response = await fetch('/machines/data', {
+		credentials: 'same-origin',
+		cache: 'no-store',
+		redirect: 'error',
+	});
+	if ([401, 403].includes(response.status)) return undefined;
+	if (!response.ok) throw new Error('Access check unavailable');
+	return credentials(await response.json(), started);
+}
+
+/**
+ * @param {Access} creds
+ * @param {Job} job
+ * @param {string} reason
+ */
+async function sendCancel(creds, job, reason) {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 10000);
+	try {
+		return await fetch(new URL(`/api/print-jobs/${job.id}/cancel`, creds.edge), {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ reason }),
+			credentials: 'omit',
+			mode: 'cors',
+			cache: 'no-store',
+			redirect: 'error',
+			signal: controller.signal,
+		});
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+/** @param {Response} response */
+function cancelFailure(response) {
+	switch (response.status) {
+		case 400:
+			return 'Enter a reason between 1 and 500 characters.';
+		case 404:
+			return 'This print job no longer exists.';
+		case 409:
+			return 'This print is already stopping or has ended.';
+		default:
+			return 'Could not cancel this print. Please try again.';
+	}
+}
+
+/** @param {Event} event */
+async function submitCancel(event) {
+	event.preventDefault();
+	if (cancelling || !cancelJob) return;
+	const job = cancelJob;
+	const reason = cancelReason.value.trim();
+	if (!reason) {
+		setCancelError('Enter a reason for canceling this print.');
+		cancelReason.focus();
+		return;
+	}
+	if (Array.from(reason).length > 500) {
+		setCancelError('Keep the reason to 500 characters or fewer.');
+		cancelReason.focus();
+		return;
+	}
+	cancelling = true;
+	cancelSubmit.disabled = true;
+	cancelDismiss.disabled = true;
+	cancelSubmit.textContent = 'Canceling…';
+	setCancelError('');
+	try {
+		let creds = access && Date.now() < access.renew ? access : await fetchAccess();
+		if (!creds) {
+			closeCancel();
+			denyAccess();
+			return;
+		}
+		let response = await sendCancel(creds, job, reason);
+		if (response.status === 401) {
+			creds = await fetchAccess();
+			if (!creds) {
+				closeCancel();
+				denyAccess();
+				return;
+			}
+			response = await sendCancel(creds, job, reason);
+		}
+		if ([401, 403].includes(response.status)) {
+			closeCancel();
+			denyAccess();
+			return;
+		}
+		if (!response.ok) {
+			setCancelError(cancelFailure(response));
+			return;
+		}
+		closeCancel();
+		statusLine.textContent = `Cancellation requested for ${job.file || 'the print'} on ${job.printer}.`;
+	} catch {
+		setCancelError('Cancellation unavailable. Please try again.');
+	} finally {
+		cancelling = false;
+		cancelSubmit.disabled = false;
+		cancelDismiss.disabled = false;
+		cancelSubmit.textContent = 'Cancel print';
+	}
 }
 
 /**
@@ -162,6 +307,8 @@ function isJob(job) {
 		['printing', 'completed', 'failed', 'stopped', 'interrupted'].includes(fields.status) &&
 		typeof fields.preheat === 'string' &&
 		typeof fields.stop_reason === 'string' &&
+		typeof fields.cancelled_by_id === 'string' &&
+		typeof fields.cancelled_by_discord === 'string' &&
 		typeof fields.started_at === 'string' &&
 		!Number.isNaN(Date.parse(fields.started_at)) &&
 		(fields.ended_at === null ||
@@ -193,7 +340,7 @@ function renderJobs(recent) {
 	const table = element('table', undefined, 'jobs-table');
 	const head = element('thead');
 	const headRow = element('tr');
-	for (const label of ['Printer', 'Status', 'File', 'Started', 'Ended', 'Note']) {
+	for (const label of ['Printer', 'Status', 'File', 'Started', 'Ended', 'Cancelled by', 'Note', 'Actions']) {
 		headRow.append(element('th', label));
 	}
 	head.append(headRow);
@@ -208,13 +355,25 @@ function renderJobs(recent) {
 	};
 	for (const job of recent) {
 		const row = element('tr');
+		const actor = job.cancelled_by_discord ? `@${job.cancelled_by_discord}` : job.cancelled_by_id || '—';
+		const action = element('td', undefined, 'machines-job-actions');
+		if (job.status === 'printing' && job.ended_at === null && !job.stop_reason) {
+			const button = element('button', 'Cancel', 'btn btn-outline');
+			button.type = 'button';
+			button.addEventListener('click', () => openCancel(job));
+			action.append(button);
+		} else {
+			action.textContent = '—';
+		}
 		row.append(
 			element('td', job.printer),
 			element('td', labels[job.status]),
 			element('td', job.file || '—'),
 			element('td', formatTime(job.started_at)),
 			element('td', formatTime(job.ended_at)),
+			element('td', actor),
 			element('td', job.stop_reason || '—'),
+			action,
 		);
 		body.append(row);
 	}
@@ -363,6 +522,18 @@ async function refresh() {
 	}
 }
 
+cancelForm.addEventListener('submit', submitCancel);
+cancelDismiss.addEventListener('click', () => {
+	if (!cancelling) closeCancel();
+});
+cancelDialog.addEventListener('cancel', event => {
+	if (cancelling) event.preventDefault();
+});
+cancelDialog.addEventListener('close', () => {
+	cancelJob = undefined;
+	setCancelError('');
+});
+
 document.addEventListener('visibilitychange', () => {
 	if (document.hidden) {
 		pause();
@@ -372,6 +543,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => {
 	suspended = true;
 	access = undefined;
+	if (cancelDialog.open) closeCancel();
 	pause();
 });
 window.addEventListener('pageshow', () => {

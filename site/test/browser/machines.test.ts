@@ -19,8 +19,19 @@ const job = {
 	status: 'stopped',
 	preheat: 'pending',
 	stop_reason: 'bed preheat limit',
+	cancelled_by_id: '',
+	cancelled_by_discord: '',
 	started_at: '2026-01-02T03:04:05Z',
 	ended_at: '2026-01-02T03:05:06Z',
+};
+const activeJob = {
+	...job,
+	id: 8,
+	file: 'busy.gcode',
+	status: 'printing',
+	preheat: 'complete',
+	stop_reason: '',
+	ended_at: null as string | null,
 };
 const jpeg = () => new Response(new Uint8Array([255, 216, 255, 217]), { headers: { 'Content-Type': 'image/jpeg' } });
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -34,6 +45,11 @@ class FakeNode extends EventTarget {
 	className = '';
 	alt = '';
 	src: string | undefined;
+	open = false;
+	value = '';
+	disabled = false;
+	type = '';
+	focused = false;
 	constructor(tag: string) {
 		super();
 		this.tag = tag;
@@ -46,6 +62,16 @@ class FakeNode extends EventTarget {
 	}
 	removeAttribute(name: 'src') {
 		this[name] = undefined;
+	}
+	showModal() {
+		this.open = true;
+	}
+	close() {
+		this.open = false;
+		this.dispatchEvent(new Event('close'));
+	}
+	focus() {
+		this.focused = true;
 	}
 	querySelectorAll(tag: string): FakeNode[] {
 		return this.children.flatMap(node => [...(node.tag === tag ? [node] : []), ...node.querySelectorAll(tag)]);
@@ -66,8 +92,16 @@ function browser({ hidden = false } = {}) {
 		'print-jobs': new FakeNode('div'),
 		'refresh-status': new FakeNode('div'),
 		'access-help': new FakeNode('div'),
+		'cancel-dialog': new FakeNode('dialog'),
+		'cancel-form': new FakeNode('form'),
+		'cancel-detail': new FakeNode('p'),
+		'cancel-reason': new FakeNode('textarea'),
+		'cancel-error': new FakeNode('p'),
+		'cancel-dismiss': new FakeNode('button'),
+		'cancel-submit': new FakeNode('button'),
 	};
 	nodes['access-help'].hidden = true;
+	nodes['cancel-error'].hidden = true;
 	const document = Object.assign(new EventTarget(), {
 		hidden,
 		getElementById: (id: keyof typeof nodes) => nodes[id],
@@ -82,6 +116,8 @@ function browser({ hidden = false } = {}) {
 	let now = 1800000000000;
 	const data = () => {
 		const claims = {
+			sub: 'member-id',
+			discord_username: 'Maker',
 			iat: Math.floor(now / 1000),
 			exp: Math.floor(now / 1000) + 60,
 			aud: 'https://edge.example',
@@ -191,6 +227,7 @@ type Browser = ReturnType<typeof browser>;
 const tokenRequests = (b: Browser) => b.requests.filter(([url]) => url === '/machines/data');
 const statusRequests = (b: Browser) => b.requests.filter(([url]) => String(url).endsWith('/api/printers'));
 const jobsRequests = (b: Browser) => b.requests.filter(([url]) => String(url).endsWith('/api/print-jobs'));
+const cancelRequests = (b: Browser) => b.requests.filter(([url]) => String(url).endsWith('/cancel'));
 const authorization = ([, init]: Request) => new Headers(init?.headers).get('Authorization');
 const image = (b: Browser) => b.nodes.printers.querySelectorAll('img')[0]!;
 const source = (url: string | URL) =>
@@ -229,7 +266,9 @@ test('fetches status and images directly with in-memory bearer tokens; renders n
 	assert.equal(b.nodes.printers.querySelectorAll('script').length, 0);
 	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[0]!.textContent, job.printer);
 	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[1]!.textContent, 'Stopped');
-	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[5]!.textContent, job.stop_reason);
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[5]!.textContent, '—');
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[6]!.textContent, job.stop_reason);
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('td')[7]!.textContent, '—');
 	const img = image(b);
 	assert.equal(img.src, 'blob:test-0');
 	assert.equal(img.hidden, true);
@@ -491,6 +530,9 @@ test('validates job history JSON before rendering it', async () => {
 		[job, null],
 		[{ ...job, status: 'mystery' }],
 		[{ ...job, stop_reason: 1 }],
+		[{ ...job, cancelled_by_id: 1 }],
+		[{ ...job, cancelled_by_discord: null }],
+		[{ ...job, cancelled_by_discord: undefined }],
 		[{ ...job, started_at: 'not a date' }],
 		[{ ...job, ended_at: 'not a date' }],
 		Array(51).fill(job),
@@ -524,4 +566,204 @@ test('rejects invalid or already-expired token responses without contacting edge
 	b.visibility(false);
 	await settle();
 	assert.equal(b.requests.length, 1);
+});
+
+async function activeBrowser(jobs = [activeJob]) {
+	const b = browser();
+	await settle();
+	b.respond(async url => (String(url).endsWith('/api/print-jobs') ? Response.json(jobs) : b.normal(url)));
+	await b.refresh();
+	return b;
+}
+
+function openCancelDialog(b: Browser) {
+	const buttons = b.nodes['print-jobs'].querySelectorAll('button');
+	assert.equal(buttons.length, 1);
+	buttons[0]!.dispatchEvent(new Event('click'));
+	assert.equal(b.nodes['cancel-dialog'].open, true);
+	return b.nodes['cancel-reason'];
+}
+
+function submitCancel(b: Browser) {
+	b.nodes['cancel-form'].dispatchEvent(new Event('submit', { cancelable: true }));
+}
+
+test('offers cancellation only for active jobs that are not already stopping', async () => {
+	const b = await activeBrowser([
+		job,
+		activeJob,
+		{ ...activeJob, id: 9, file: 'other.gcode', stop_reason: 'bed preheat limit' },
+	]);
+	const buttons = b.nodes['print-jobs'].querySelectorAll('button');
+	assert.equal(buttons.length, 1);
+	assert.equal(buttons[0]!.textContent, 'Cancel');
+	buttons[0]!.dispatchEvent(new Event('click'));
+	assert.equal(b.nodes['cancel-dialog'].open, true);
+	assert.equal(b.nodes['cancel-detail'].textContent, 'Cancel busy.gcode on Maker?');
+	assert.equal(b.nodes['cancel-reason'].focused, true);
+	assert.equal(b.nodes['cancel-reason'].value, '');
+});
+
+test('validates cancellation reasons before contacting the edge', async () => {
+	const b = await activeBrowser();
+	openCancelDialog(b);
+	const invalid: [string, RegExp][] = [
+		['', /Enter a reason/],
+		['   ', /Enter a reason/],
+		['😀'.repeat(501), /500 characters/],
+	];
+	for (const [value, message] of invalid) {
+		b.nodes['cancel-reason'].value = value;
+		submitCancel(b);
+		await settle();
+		assert.equal(b.nodes['cancel-dialog'].open, true);
+		assert.equal(b.nodes['cancel-error'].hidden, false);
+		assert.match(b.nodes['cancel-error'].textContent, message);
+		assert.equal(cancelRequests(b).length, 0);
+	}
+});
+
+test('cancels an active job with a trimmed reason and records the Discord handle', async () => {
+	const b = await activeBrowser();
+	openCancelDialog(b);
+	b.nodes['cancel-reason'].value = '  nozzle clogged  ';
+	const cancelled = {
+		...activeJob,
+		status: 'stopped',
+		stop_reason: 'nozzle clogged',
+		cancelled_by_id: 'member-id',
+		cancelled_by_discord: 'Maker',
+		ended_at: '2026-01-02T03:06:07Z',
+	};
+	b.respond(async url => {
+		if (String(url).endsWith('/cancel')) return new Response(null, { status: 202 });
+		if (String(url).endsWith('/api/print-jobs')) return Response.json([cancelled]);
+		return b.normal(url);
+	});
+	submitCancel(b);
+	await settle();
+	await settle();
+	const cancels = cancelRequests(b);
+	assert.equal(cancels.length, 1);
+	const [url, init] = cancels[0]!;
+	assert.equal(String(url), 'https://edge.example/api/print-jobs/8/cancel');
+	assert.equal(init?.method, 'POST');
+	assert.match(authorization(cancels[0]!) ?? '', /^Bearer header\./);
+	const headers = new Headers(init?.headers);
+	assert.equal(headers.get('Content-Type'), 'application/json');
+	assert.equal(init?.body, JSON.stringify({ reason: 'nozzle clogged' }));
+	const { credentials, mode, redirect, cache } = init as RequestInit & { cache?: string };
+	assert.deepEqual(
+		{ credentials, mode, redirect, cache },
+		{ credentials: 'omit', mode: 'cors', redirect: 'error', cache: 'no-store' },
+	);
+	assert.ok(init?.signal);
+	assert.equal(b.nodes['cancel-dialog'].open, false);
+	assert.equal(b.nodes['refresh-status'].textContent, 'Cancellation requested for busy.gcode on Maker.');
+	await b.refresh();
+	const cells = b.nodes['print-jobs'].querySelectorAll('td');
+	assert.equal(cells[5]!.textContent, '@Maker');
+	assert.equal(cells[6]!.textContent, 'nozzle clogged');
+	assert.equal(cells[7]!.textContent, '—');
+	assert.equal(b.nodes['print-jobs'].querySelectorAll('button').length, 0);
+});
+
+test('refreshes credentials and retries cancellation once after a 401', async () => {
+	const b = await activeBrowser();
+	openCancelDialog(b);
+	b.nodes['cancel-reason'].value = 'wrong spool';
+	b.jump(1000);
+	let attempts = 0;
+	b.respond(async url => {
+		if (String(url).endsWith('/cancel')) {
+			attempts++;
+			return new Response(null, { status: attempts === 1 ? 401 : 202 });
+		}
+		return b.normal(url);
+	});
+	submitCancel(b);
+	await settle();
+	await settle();
+	const cancels = cancelRequests(b);
+	assert.equal(cancels.length, 2);
+	assert.equal(tokenRequests(b).length, 2);
+	assert.notEqual(authorization(cancels[0]!), authorization(cancels[1]!));
+	assert.equal(b.nodes['cancel-dialog'].open, false);
+	assert.equal(b.nodes['refresh-status'].textContent, 'Cancellation requested for busy.gcode on Maker.');
+});
+
+for (const status of [401, 403]) {
+	test(`denies access when cancellation remains ${status} after any refresh`, async () => {
+		const b = await activeBrowser();
+		openCancelDialog(b);
+		b.nodes['cancel-reason'].value = 'clog';
+		b.respond(async url => (String(url).endsWith('/cancel') ? new Response(null, { status }) : b.normal(url)));
+		submitCancel(b);
+		await settle();
+		await settle();
+		assert.equal(cancelRequests(b).length, status === 401 ? 2 : 1);
+		assert.equal(tokenRequests(b).length, status === 401 ? 2 : 1);
+		assert.equal(b.nodes['cancel-dialog'].open, false);
+		assert.equal(b.nodes['access-help'].hidden, false);
+		assert.match(b.nodes['refresh-status'].textContent, /access ended/);
+		const requests = b.requests.length;
+		await b.advance(120000);
+		assert.equal(b.requests.length, requests);
+	});
+}
+
+for (const [status, message] of [
+	[404, /no longer exists/],
+	[409, /already stopping/],
+] as const) {
+	test(`keeps the dialog open when cancellation returns ${status}`, async () => {
+		const b = await activeBrowser();
+		openCancelDialog(b);
+		b.nodes['cancel-reason'].value = 'clog';
+		b.respond(async url => (String(url).endsWith('/cancel') ? new Response(null, { status }) : b.normal(url)));
+		submitCancel(b);
+		await settle();
+		await settle();
+		assert.equal(b.nodes['cancel-dialog'].open, true);
+		assert.equal(b.nodes['cancel-error'].hidden, false);
+		assert.match(b.nodes['cancel-error'].textContent, message);
+		assert.equal(b.nodes['cancel-submit'].disabled, false);
+		assert.equal(b.nodes['cancel-dismiss'].disabled, false);
+		assert.equal(b.nodes['cancel-submit'].textContent, 'Cancel print');
+		assert.equal(b.nodes['refresh-status'].textContent, '');
+	});
+}
+
+test('preserves cancellation input across dashboard refreshes', async () => {
+	const b = await activeBrowser();
+	openCancelDialog(b);
+	b.nodes['cancel-reason'].value = 'draft reason';
+	await b.refresh();
+	assert.equal(b.nodes['cancel-dialog'].open, true);
+	assert.equal(b.nodes['cancel-detail'].textContent, 'Cancel busy.gcode on Maker?');
+	assert.equal(b.nodes['cancel-reason'].value, 'draft reason');
+});
+
+test('prevents closing the dialog while a cancellation request is in flight', async () => {
+	const b = await activeBrowser();
+	openCancelDialog(b);
+	b.nodes['cancel-reason'].value = 'clog';
+	const finish = Promise.withResolvers<Response>();
+	b.respond(async url => (String(url).endsWith('/cancel') ? finish.promise : b.normal(url)));
+	submitCancel(b);
+	await settle();
+	await settle();
+	assert.equal(b.nodes['cancel-submit'].disabled, true);
+	assert.equal(b.nodes['cancel-dismiss'].disabled, true);
+	assert.equal(b.nodes['cancel-submit'].textContent, 'Canceling…');
+	const cancelEvent = new Event('cancel', { cancelable: true });
+	b.nodes['cancel-dialog'].dispatchEvent(cancelEvent);
+	assert.equal(cancelEvent.defaultPrevented, true);
+	finish.resolve(new Response(null, { status: 202 }));
+	await settle();
+	await settle();
+	assert.equal(b.nodes['cancel-dialog'].open, false);
+	assert.equal(b.nodes['cancel-submit'].disabled, false);
+	assert.equal(b.nodes['cancel-dismiss'].disabled, false);
+	assert.equal(b.nodes['cancel-submit'].textContent, 'Cancel print');
 });

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -270,6 +272,134 @@ func TestPrinterReportDrivesJobTracking(t *testing.T) {
 	jobs, err := e.tracker.recent(10)
 	if err != nil || len(jobs) != 2 || jobs[0].PrinterName != "B" || jobs[0].StopReason != stopReason {
 		t.Fatalf("jobs = %+v, err = %v", jobs, err)
+	}
+}
+
+func TestCancelPrintJobStopsAndRecordsActor(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	e, stopped := newJobTestEdge(t, now)
+	e.tracker.seen["a"] = true
+	e.tracker.observe("a", "Alpha", jobSnapshot("a", "RUNNING", 25, 60, "part.gcode"))
+	jobs, err := e.tracker.recent(1)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs = %+v, err = %v", jobs, err)
+	}
+	job := jobs[0]
+	_, tunnel := e.routes()
+	token := workerTestToken(printerClaims())
+	cancel := func(reason string) *httptest.ResponseRecorder {
+		return request(tunnel, "POST", "/api/print-jobs/"+strconv.FormatInt(job.ID, 10)+"/cancel",
+			`{"reason":`+reason+`}`, "Authorization", "Bearer "+token, "Content-Type", "application/json")
+	}
+
+	if w := cancel(`"  nozzle clogged\n"`); w.Code != http.StatusAccepted {
+		t.Fatalf("cancel status = %d: %s", w.Code, w.Body.String())
+	}
+	if got := waitStoppedJob(t, stopped); got != "a" {
+		t.Fatalf("stopped serial = %q, want a", got)
+	}
+	jobs, err = e.tracker.recent(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs[0].StopReason != "nozzle clogged" || jobs[0].CancelledByID != strings.Repeat("a", 32) ||
+		jobs[0].CancelledByDiscord != "maker" || jobs[0].Status != jobStatusPrinting {
+		t.Fatalf("cancelled job = %+v", jobs[0])
+	}
+
+	if w := cancel(`"again"`); w.Code != http.StatusConflict {
+		t.Fatalf("duplicate cancel status = %d", w.Code)
+	}
+	select {
+	case got := <-stopped:
+		t.Fatalf("duplicate cancel stopped %q", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	w := request(tunnel, "GET", "/api/print-jobs", "", "Authorization", "Bearer "+token)
+	var exposed []printJob
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &exposed) != nil || len(exposed) != 1 ||
+		exposed[0].CancelledByDiscord != "maker" || exposed[0].StopReason != "nozzle clogged" {
+		t.Fatalf("print jobs response = %d %s", w.Code, w.Body.String())
+	}
+
+	e.tracker.observe("a", "Alpha", jobSnapshot("a", "IDLE", 25, 0, "part.gcode"))
+	jobs, err = e.tracker.recent(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs[0].Status != jobStatusStopped || jobs[0].EndedAt == nil || jobs[0].CancelledByDiscord != "maker" {
+		t.Fatalf("finished cancelled job = %+v", jobs[0])
+	}
+}
+
+func TestCancelPrintJobRejectsInvalidRequests(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	e, stopped := newJobTestEdge(t, now)
+	e.tracker.seen["a"] = true
+	e.tracker.observe("a", "Alpha", jobSnapshot("a", "RUNNING", 25, 60, "part.gcode"))
+	jobs, err := e.tracker.recent(1)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs = %+v, err = %v", jobs, err)
+	}
+	job := jobs[0]
+	_, tunnel := e.routes()
+	path := "/api/print-jobs/" + strconv.FormatInt(job.ID, 10) + "/cancel"
+	token := workerTestToken(printerClaims())
+	send := func(path, body, token string) *httptest.ResponseRecorder {
+		headers := []string{"Content-Type", "application/json"}
+		if token != "" {
+			headers = append(headers, "Authorization", "Bearer "+token)
+		}
+		return request(tunnel, "POST", path, body, headers...)
+	}
+
+	for _, tc := range []struct {
+		name, path, body, token string
+		want                    int
+	}{
+		{"missing discord", path, `{"reason":"ok"}`, func() string {
+			claims := printerClaims()
+			delete(claims, "discord_username")
+			return workerTestToken(claims)
+		}(), http.StatusUnauthorized},
+		{"missing member", path, `{"reason":"ok"}`, func() string {
+			claims := printerClaims()
+			claims["sub"] = ""
+			return workerTestToken(claims)
+		}(), http.StatusUnauthorized},
+		{"invalid id", "/api/print-jobs/abc/cancel", `{"reason":"ok"}`, token, http.StatusBadRequest},
+		{"zero id", "/api/print-jobs/0/cancel", `{"reason":"ok"}`, token, http.StatusBadRequest},
+		{"unknown job", "/api/print-jobs/999/cancel", `{"reason":"ok"}`, token, http.StatusNotFound},
+		{"invalid json", path, `{`, token, http.StatusBadRequest},
+		{"unknown field", path, `{"reason":"ok","extra":1}`, token, http.StatusBadRequest},
+		{"missing reason", path, `{}`, token, http.StatusBadRequest},
+		{"blank reason", path, `{"reason":"   "}`, token, http.StatusBadRequest},
+		{"overlong reason", path, `{"reason":"` + strings.Repeat("x", 501) + `"}`, token, http.StatusBadRequest},
+		{"nul reason", path, `{"reason":"bad\u0000"}`, token, http.StatusBadRequest},
+	} {
+		if w := send(tc.path, tc.body, tc.token); w.Code != tc.want {
+			t.Fatalf("%s: status = %d, want %d: %s", tc.name, w.Code, tc.want, w.Body.String())
+		}
+	}
+	select {
+	case got := <-stopped:
+		t.Fatalf("invalid cancellation stopped %q", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	jobs, err = e.tracker.recent(1)
+	if err != nil || jobs[0].StopReason != "" || jobs[0].CancelledByID != "" || jobs[0].CancelledByDiscord != "" {
+		t.Fatalf("job changed after invalid requests: %+v, err = %v", jobs, err)
+	}
+
+	e.tracker.observe("a", "Alpha", jobSnapshot("a", "FINISH", 25, 0, "part.gcode"))
+	if w := send(path, `{"reason":"too late"}`, token); w.Code != http.StatusConflict {
+		t.Fatalf("ended job cancel status = %d", w.Code)
+	}
+	select {
+	case got := <-stopped:
+		t.Fatalf("ended job stopped %q", got)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
