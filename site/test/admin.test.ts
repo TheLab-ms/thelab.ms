@@ -170,6 +170,7 @@ describe('Admin', () => {
 
 		await addSwipe(active.member_id, 'active-1', nowSeconds, 1);
 		await addSwipe(active.member_id, 'active-2', nowSeconds, 1);
+		await addSwipe(active.member_id, 'active-3', tenDaysAgo, 1);
 		await addSwipe(legacy.member_id, 'legacy-1', nowSeconds, 1);
 		await addSwipe(dropped.member_id, 'denied-1', nowSeconds, 0);
 		await addSwipe(null, 'unassigned-1', nowSeconds, 1);
@@ -184,6 +185,11 @@ describe('Admin', () => {
 		expect(html).toContain(
 			'<span class="admin-metric-label">Visitors today</span><strong class="admin-metric-value">2</strong>',
 		);
+		expect(html).toContain(
+			'<span class="admin-metric-label">Visitors in last 30 days</span><strong class="admin-metric-value">2</strong>',
+		);
+		expect(html).not.toContain('Visitors this month');
+		expect(html).not.toContain('Unique visitors per month');
 		expect(html).toContain(
 			'<span class="admin-metric-label">Active paying members</span><strong class="admin-metric-value">2</strong>',
 		);

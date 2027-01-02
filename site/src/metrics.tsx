@@ -54,26 +54,6 @@ function dayBuckets(at: number) {
 	return buckets;
 }
 
-function monthBuckets(at: number) {
-	const thisMonth = Temporal.Instant.fromEpochMilliseconds(at * 1000)
-		.toZonedDateTimeISO(EVENT_ZONE)
-		.with({ day: 1 })
-		.startOfDay();
-	const buckets: Bucket[] = [];
-	for (let offset = 11; offset >= 0; offset--) {
-		const start = thisMonth.subtract({ months: offset });
-		const end = start.add({ months: 1 });
-		const date = start.toPlainDate();
-		buckets.push({
-			start: epochSeconds(start),
-			end: epochSeconds(end),
-			label: `${MONTHS[date.month - 1]} ${date.year}`,
-			fullLabel: `${date.year}-${String(date.month).padStart(2, '0')}`,
-		});
-	}
-	return buckets;
-}
-
 const localDateTime = (seconds: number) =>
 	Temporal.Instant.fromEpochMilliseconds(seconds * 1000)
 		.toZonedDateTimeISO(EVENT_ZONE)
@@ -433,9 +413,9 @@ function metricCard(label: string, value: string | number, hint: string) {
 export async function metricsPage(env: Env) {
 	const at = now();
 	const days = dayBuckets(at);
-	const months = monthBuckets(at);
 	const dayEnd = days.at(-1)?.end ?? at;
-	const visitorStatements = [...days, ...months].map(bucket =>
+	const windowStart = days[0]?.start ?? at;
+	const visitorStatements = [...days, { start: windowStart, end: dayEnd }].map(bucket =>
 		env.DB.prepare(VISITOR_SQL).bind(bucket.start, bucket.end),
 	);
 	const results = await env.DB.batch([
@@ -444,7 +424,7 @@ export async function metricsPage(env: Env) {
 		env.DB.prepare(`SELECT id, created, member_id, event_type, details FROM member_events
       WHERE created >= ? AND created < ?
         AND event_type IN ('SubscriptionStatusChanged', 'NonBillableChanged', 'LegacyBillingChanged')
-      ORDER BY created, id`).bind(days[0]?.start ?? at, dayEnd),
+      ORDER BY created, id`).bind(windowStart, dayEnd),
 	]);
 	const countAt = (index: number) => {
 		const row = results[index]?.results[0] as { total?: unknown } | undefined;
@@ -455,15 +435,10 @@ export async function metricsPage(env: Env) {
 		fullLabel: bucket.fullLabel,
 		value: countAt(index),
 	}));
-	const monthlyPoints: Point[] = months.map((bucket, index) => ({
-		label: bucket.label,
-		fullLabel: bucket.fullLabel,
-		value: countAt(days.length + index),
-	}));
-	const members = (results[days.length + months.length]?.results ?? []) as Member[];
-	const events = (results[days.length + months.length + 1]?.results ?? []) as MembershipEvent[];
+	const visitorsLast30Days = countAt(days.length);
+	const members = (results[days.length + 1]?.results ?? []) as Member[];
+	const events = (results[days.length + 2]?.results ?? []) as MembershipEvent[];
 	const memberByID = new Map(members.map(member => [member.member_id, member]));
-	const windowStart = days[0]?.start ?? at;
 
 	const states = new Map<string, PayState>();
 	for (const member of members) {
@@ -550,7 +525,6 @@ export async function metricsPage(env: Env) {
 	const joinedCount = joined.length;
 	const droppedCount = dropped.length;
 	const todayVisitors = dailyPoints.at(-1)?.value ?? 0;
-	const monthVisitors = monthlyPoints.at(-1)?.value ?? 0;
 	const activeCount = activePoints.at(-1)?.value ?? 0;
 	const duesVolume = membershipDuesVolume(members);
 	const duesGroups: DuesGroup[] = [
@@ -566,12 +540,14 @@ export async function metricsPage(env: Env) {
 	return page(
 		'Metrics',
 		<>
-			<p class="admin-help">
-				Door visits and paying membership. Days and months use Central time (America/Chicago).
-			</p>
+			<p class="admin-help">Door visits and paying membership. Days use Central time (America/Chicago).</p>
 			<div class="admin-metrics-cards">
 				{metricCard('Visitors today', todayVisitors, dailyPoints.at(-1)?.label ?? 'No visits yet')}
-				{metricCard('Visitors this month', monthVisitors, monthlyPoints.at(-1)?.label ?? 'No visits yet')}
+				{metricCard(
+					'Visitors in last 30 days',
+					visitorsLast30Days,
+					days.length ? `${days[0]?.label} – ${days.at(-1)?.label}` : 'No visits yet',
+				)}
 				{metricCard(
 					'Active paying members',
 					activeCount,
@@ -584,12 +560,6 @@ export async function metricsPage(env: Env) {
 				<p class="admin-help">Distinct members with an allowed fob swipe · last 30 days</p>
 				{barChart(dailyPoints, 'Unique visitors per day for the last 30 days')}
 				{dataTable('Daily unique visitors', 'Visitors', dailyPoints)}
-			</section>
-			<section class="admin-section" aria-labelledby="monthly-visitors">
-				<h2 id="monthly-visitors">Unique visitors per month</h2>
-				<p class="admin-help">Distinct members with an allowed fob swipe · last 12 months</p>
-				{barChart(monthlyPoints, 'Unique visitors per month for the last 12 months')}
-				{dataTable('Monthly unique visitors', 'Visitors', monthlyPoints)}
 			</section>
 			<section class="admin-section" aria-labelledby="active-paying">
 				<h2 id="active-paying">Active paying members</h2>
