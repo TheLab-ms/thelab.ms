@@ -8,7 +8,6 @@ import {
 	HttpError,
 	isOngoingSubscription,
 	isRecord,
-	logError,
 	loginRedirect,
 	type DuesInterval,
 	type Member,
@@ -160,11 +159,7 @@ export function subscriptionDues(subscription: Subscription | undefined): Dues |
 }
 
 // Copies the customer's current subscription into D1 and applies the result.
-export async function syncMember(
-	env: Env,
-	member: Pick<Member, 'member_id' | 'stripe_customer_id'>,
-	{ applyAccess = true }: { applyAccess?: boolean } = {},
-) {
+export async function syncMember(env: Env, member: Pick<Member, 'member_id' | 'stripe_customer_id'>) {
 	const customer = member.stripe_customer_id;
 	const sync = await env.DB.prepare(`UPDATE members SET stripe_sync_version = stripe_sync_version + 1
     WHERE member_id = ? AND stripe_customer_id IS ? RETURNING stripe_sync_version`)
@@ -195,108 +190,8 @@ export async function syncMember(
 		)
 		.first();
 	if (!updated) return; // Superseded by a newer sync, deletion, or customer change.
-	if (!applyAccess) return;
 	await pushFobs(env);
 	await syncDiscordRole(env, member.member_id);
-}
-
-const DUES_BACKFILL_BATCH = 20;
-
-export interface BackfillFailure {
-	member_id: string;
-	stripe_customer_id: string;
-	message: string;
-}
-
-export interface BackfillResult {
-	synced: number;
-	next: string | null;
-	done: boolean;
-	retry: boolean;
-	failures: BackfillFailure[];
-}
-
-const transientProviderFailure = (error: unknown) =>
-	error instanceof ProviderError &&
-	(error.providerStatus === undefined || error.providerStatus === 429 || error.providerStatus >= 500);
-
-// A missing or invalid customer is specific to that member; auth, rate-limit,
-// and Stripe/network failures should stop the batch so it can be retried.
-const skippableProviderFailure = (error: unknown) =>
-	error instanceof ProviderError &&
-	error.providerStatus !== undefined &&
-	error.providerStatus >= 400 &&
-	error.providerStatus < 500 &&
-	error.providerStatus !== 401 &&
-	error.providerStatus !== 403 &&
-	error.providerStatus !== 429;
-
-function failureMessage(error: unknown) {
-	if (error instanceof ProviderError) {
-		if (error.providerStatus === undefined) {
-			const cause = error.cause instanceof Error && error.cause.message ? `: ${error.cause.message}` : '';
-			return `Stripe request failed${cause}`;
-		}
-		const code = typeof error.providerCode === 'string' && error.providerCode ? ` (${error.providerCode})` : '';
-		return `Stripe returned HTTP ${error.providerStatus}${code}`;
-	}
-	return error instanceof HttpError ? error.message : 'Unexpected error';
-}
-
-async function syncBackfillMember(env: Env, member: Pick<Member, 'member_id' | 'stripe_customer_id'>) {
-	for (let attempt = 0; ; attempt++) {
-		try {
-			await syncMember(env, member, { applyAccess: false });
-			return;
-		} catch (error) {
-			if (attempt < 1 && transientProviderFailure(error)) {
-				await new Promise(resolve => setTimeout(resolve, 250));
-				continue;
-			}
-			throw error;
-		}
-	}
-}
-
-// Temporary one-time backfill: syncs Stripe billing fields without touching
-// door access or Discord roles, in member_id batches for safe resumption.
-export async function backfillMemberDues(env: Env, after = ''): Promise<BackfillResult> {
-	const { results } = await env.DB.prepare(`SELECT member_id, stripe_customer_id FROM members
-    WHERE stripe_customer_id IS NOT NULL AND member_id > ? ORDER BY member_id LIMIT ?`)
-		.bind(after, DUES_BACKFILL_BATCH + 1)
-		.all<Pick<Member, 'member_id'> & { stripe_customer_id: string }>();
-	const members = results.slice(0, DUES_BACKFILL_BATCH);
-	const failures: BackfillFailure[] = [];
-	let synced = 0,
-		next: string | null = null,
-		stopped = false;
-	for (const [index, member] of members.entries()) {
-		try {
-			await syncBackfillMember(env, member);
-			synced++;
-			next = member.member_id;
-		} catch (error) {
-			logError('admin.dues_backfill_failed', error, {
-				member_id: member.member_id,
-				stripe_customer_id: member.stripe_customer_id,
-			});
-			failures.push({
-				member_id: member.member_id,
-				stripe_customer_id: member.stripe_customer_id,
-				message: failureMessage(error),
-			});
-			if (skippableProviderFailure(error)) {
-				next = member.member_id;
-				continue;
-			}
-			stopped = true;
-			next = index === 0 ? after : (members[index - 1]?.member_id ?? after);
-			break;
-		}
-	}
-	const done = !stopped && results.length <= DUES_BACKFILL_BATCH;
-	if (done) next = null;
-	return { synced, next, done, retry: stopped, failures };
 }
 
 // Returns the Stripe customer whose members need a sync, and any statement to

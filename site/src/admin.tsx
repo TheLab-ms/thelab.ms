@@ -26,7 +26,7 @@ import {
 	type Member,
 	type MemberEvent,
 } from './lib.ts';
-import { backfillMemberDues, checkoutLink, setDiscordRole, syncDiscordRole, syncMember } from './billing.ts';
+import { checkoutLink, setDiscordRole, syncDiscordRole, syncMember } from './billing.ts';
 import { pushFobs } from './edge.tsx';
 import { adjustWallet } from './wallet.tsx';
 import { devAuth } from './dev.tsx';
@@ -1156,82 +1156,6 @@ async function editor(
 	);
 }
 
-// Temporary one-time backfill page. Remove after running it once in production.
-function backfillStartPage() {
-	return page(
-		'Backfill membership dues',
-		<>
-			<p>
-				Syncs membership dues from Stripe for every member with a linked Stripe customer, in batches, without
-				changing Discord roles or door access.
-			</p>
-			<form method="post" action="/admin/backfill-dues" class="admin-form">
-				<div class="admin-actions">
-					<button class="btn btn-primary" type="submit">
-						Start backfill
-					</button>
-				</div>
-			</form>
-		</>,
-		{ admin: true, adminSection: 'members' },
-	);
-}
-
-async function backfillDuesPage(env: Env, after: string) {
-	const result = await backfillMemberDues(env, after);
-	const failures = result.failures.length ? (
-		<div class="admin-notice admin-notice--error" role="alert">
-			<p>
-				{result.retry
-					? 'Stripe could not complete this batch.'
-					: 'Some members could not be read from Stripe and were skipped.'}
-			</p>
-			{result.failures.map(failure => (
-				<p>
-					<a href={memberPath({ member_id: failure.member_id })}>{failure.member_id}</a> (
-					{failure.stripe_customer_id}): {failure.message}
-				</p>
-			))}
-		</div>
-	) : null;
-	return page(
-		'Backfill membership dues',
-		<>
-			<p>
-				Synced {result.synced} member{result.synced === 1 ? '' : 's'}.
-				{result.done
-					? ' Membership dues backfill complete.'
-					: failures
-						? ' Review the issue below before continuing.'
-						: ' Continuing automatically…'}
-			</p>
-			{failures}
-			{!result.done && (
-				<form
-					method="post"
-					action="/admin/backfill-dues"
-					data-backfill={result.failures.length ? undefined : ''}
-				>
-					<input type="hidden" name="after" value={result.next ?? ''} />
-					<button class="btn btn-primary" type="submit">
-						{result.retry ? 'Retry batch' : 'Continue'}
-					</button>
-				</form>
-			)}
-			{result.done ? (
-				<p>
-					<a href="/admin">Back to members</a>
-				</p>
-			) : result.failures.length ? (
-				<p>
-					<a href="/admin/backfill-dues">Restart from the beginning</a>
-				</p>
-			) : null}
-		</>,
-		{ admin: true, adminSection: 'members' },
-	);
-}
-
 // ────────────────────────────────────────────────────────────────────────
 // Routing
 // ────────────────────────────────────────────────────────────────────────
@@ -1247,11 +1171,6 @@ export async function adminRequest(request: Request, env: Env) {
 	const path = url.pathname.replace(/\/$/, '');
 	const route = `${request.method} ${path}`;
 	if (route === 'GET /admin') return memberList(url, env);
-	if (route === 'GET /admin/backfill-dues') return backfillStartPage();
-	if (route === 'POST /admin/backfill-dues') {
-		const form = await readForm(request);
-		return backfillDuesPage(env, form.after ?? '');
-	}
 	if (route === 'GET /admin/metrics') return metricsPage(env);
 	if (route === 'GET /admin/events') return history(url, env);
 	if (route === 'GET /admin/members/new') return newMemberForm(env);
