@@ -1179,30 +1179,55 @@ function backfillStartPage() {
 
 async function backfillDuesPage(env: Env, after: string) {
 	const result = await backfillMemberDues(env, after);
+	const failures = result.failures.length ? (
+		<div class="admin-notice admin-notice--error" role="alert">
+			<p>
+				{result.retry
+					? 'Stripe could not complete this batch.'
+					: 'Some members could not be read from Stripe and were skipped.'}
+			</p>
+			{result.failures.map(failure => (
+				<p>
+					<a href={memberPath({ member_id: failure.member_id })}>{failure.member_id}</a> (
+					{failure.stripe_customer_id}): {failure.message}
+				</p>
+			))}
+		</div>
+	) : null;
 	return page(
 		'Backfill membership dues',
-		result.next ? (
-			<>
-				<p>
-					Synced {result.synced} member{result.synced === 1 ? '' : 's'}. Continuing automatically…
-				</p>
-				<form method="post" action="/admin/backfill-dues" data-backfill>
-					<input type="hidden" name="after" value={result.next} />
+		<>
+			<p>
+				Synced {result.synced} member{result.synced === 1 ? '' : 's'}.
+				{result.done
+					? ' Membership dues backfill complete.'
+					: failures
+						? ' Review the issue below before continuing.'
+						: ' Continuing automatically…'}
+			</p>
+			{failures}
+			{!result.done && (
+				<form
+					method="post"
+					action="/admin/backfill-dues"
+					data-backfill={result.failures.length ? undefined : ''}
+				>
+					<input type="hidden" name="after" value={result.next ?? ''} />
 					<button class="btn btn-primary" type="submit">
-						Continue
+						{result.retry ? 'Retry batch' : 'Continue'}
 					</button>
 				</form>
-			</>
-		) : (
-			<>
-				<p>
-					Synced {result.synced} member{result.synced === 1 ? '' : 's'}. Membership dues backfill complete.
-				</p>
+			)}
+			{result.done ? (
 				<p>
 					<a href="/admin">Back to members</a>
 				</p>
-			</>
-		),
+			) : result.failures.length ? (
+				<p>
+					<a href="/admin/backfill-dues">Restart from the beginning</a>
+				</p>
+			) : null}
+		</>,
 		{ admin: true, adminSection: 'members' },
 	);
 }

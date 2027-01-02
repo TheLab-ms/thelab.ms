@@ -337,7 +337,7 @@ export async function provider<T extends object>(service: string, url: string, i
 	if (!response.ok || !isRecord(data))
 		throw new ProviderError(service, {
 			providerStatus: response.status,
-			providerCode: isRecord(data) ? data.code : undefined,
+			providerCode: isRecord(data) ? (isRecord(data.error) ? data.error.code : data.code) : undefined,
 		});
 	return data as T;
 }

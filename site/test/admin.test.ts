@@ -488,6 +488,114 @@ describe('Admin', () => {
 		});
 	});
 
+	it('skips missing Stripe customers during dues backfill and reports them', async () => {
+		quiet();
+		const okID = '1'.repeat(32),
+			missingID = '2'.repeat(32);
+		await insertMember({ member_id: okID, stripe_customer_id: 'cus_ok' });
+		await insertMember({ member_id: missingID, stripe_customer_id: 'cus_missing' });
+		const missing = () =>
+			new Response(JSON.stringify({ error: { code: 'resource_missing' } }), {
+				status: 404,
+				headers: { 'Content-Type': 'application/json' },
+			});
+		mockFetch([
+			['GET', 'https://api.stripe.com/v1/customers/cus_ok', { id: 'cus_ok' }],
+			[
+				'GET',
+				/\/v1\/subscriptions\?customer=cus_ok/,
+				{
+					data: [
+						{
+							id: 'sub_ok',
+							status: 'active',
+							items: {
+								data: [
+									{
+										quantity: 1,
+										price: {
+											currency: 'usd',
+											unit_amount: 5000,
+											recurring: { interval: 'month', interval_count: 1 },
+										},
+									},
+								],
+							},
+						},
+					],
+					has_more: false,
+				},
+			],
+			['GET', 'https://api.stripe.com/v1/customers/cus_missing', missing],
+			['GET', /\/v1\/subscriptions\?customer=cus_missing/, missing],
+		]);
+		const response = await call('/admin/backfill-dues', post({}, { Cookie: cookie }));
+		expect(response.status).toBe(200);
+		const html = await response.text();
+		expect(html).toContain('Synced 1 member.');
+		expect(html).toContain('Membership dues backfill complete.');
+		expect(html).toContain('Some members could not be read from Stripe and were skipped.');
+		expect(html).toContain('cus_missing');
+		expect(html).toContain('Stripe returned HTTP 404 (resource_missing)');
+		expect(html).not.toContain('data-backfill');
+		expect((await readMember(okID))?.dues_cents).toBe(5000);
+		expect((await readMember(missingID))?.dues_cents).toBeNull();
+	});
+
+	it('pauses dues backfill on Stripe auth failures and retries the failed batch', async () => {
+		quiet();
+		const okID = '3'.repeat(32),
+			badID = '4'.repeat(32);
+		await insertMember({ member_id: okID, stripe_customer_id: 'cus_ok' });
+		await insertMember({ member_id: badID, stripe_customer_id: 'cus_bad' });
+		const unauthorized = () =>
+			new Response(JSON.stringify({ error: { code: 'api_key_invalid' } }), {
+				status: 401,
+				headers: { 'Content-Type': 'application/json' },
+			});
+		mockFetch([
+			['GET', 'https://api.stripe.com/v1/customers/cus_ok', { id: 'cus_ok' }],
+			[
+				'GET',
+				/\/v1\/subscriptions\?customer=cus_ok/,
+				{
+					data: [
+						{
+							id: 'sub_ok',
+							status: 'active',
+							items: {
+								data: [
+									{
+										quantity: 1,
+										price: {
+											currency: 'usd',
+											unit_amount: 5000,
+											recurring: { interval: 'month', interval_count: 1 },
+										},
+									},
+								],
+							},
+						},
+					],
+					has_more: false,
+				},
+			],
+			['GET', 'https://api.stripe.com/v1/customers/cus_bad', unauthorized],
+			['GET', /\/v1\/subscriptions\?customer=cus_bad/, unauthorized],
+		]);
+		const response = await call('/admin/backfill-dues', post({}, { Cookie: cookie }));
+		expect(response.status).toBe(200);
+		const html = await response.text();
+		expect(html).toContain('Synced 1 member.');
+		expect(html).toContain('Stripe could not complete this batch.');
+		expect(html).toContain('Stripe returned HTTP 401 (api_key_invalid)');
+		expect(html).toContain('Retry batch');
+		expect(html).toContain(`name="after" value="${okID}"`);
+		expect(html).not.toContain('data-backfill');
+		expect((await readMember(okID))?.dues_cents).toBe(5000);
+		expect((await readMember(badID))?.dues_cents).toBeNull();
+	});
+
 	it('prevents an old admin form from unlinking a newly completed payment', async () => {
 		quiet();
 		const member = await insertMember({ email: 'maker@example.com' });
