@@ -249,8 +249,8 @@ function lineChart(points: readonly Point[], label: string) {
 }
 
 // Membership is discounted when metadata says so, or when dues are at or below
-// $15/month (or the $180/year equivalent) despite missing discount metadata.
-const DISCOUNTED_DUES_ANNUAL_CENTS = 1500 * 12;
+// the $25/month (or $300/year equivalent) discount rate despite missing metadata.
+const DISCOUNTED_DUES_ANNUAL_CENTS = 2500 * 12;
 
 type DuesGroupKey = 'discounted' | 'full-price';
 
@@ -571,7 +571,7 @@ export async function metricsPage(env: Env) {
 				<h2 id="dues-volume">Membership dues volume</h2>
 				<p class="admin-help">
 					Active paying members with tracked dues · shown per month; annual dues divided by 12 · discounted
-					means an explicit discount or dues at or below $15/month (or $180/year)
+					means an explicit discount or dues at or below $25/month (or $300/year)
 					{excludedDues}
 				</p>
 				{duesTotalMembers > 0 ? (

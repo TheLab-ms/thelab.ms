@@ -210,8 +210,10 @@ describe('Admin', () => {
 		await insertMember({ ...active, dues_cents: 1500, dues_interval: 'month' });
 		await insertMember({ ...active, dues_cents: 18000, dues_interval: 'year' });
 		await insertMember({ ...active, discount_type: 'family', dues_cents: 72000, dues_interval: 'year' });
-		await insertMember({ ...active, dues_cents: 2000, dues_interval: 'month' });
-		await insertMember({ ...active, dues_cents: 24000, dues_interval: 'year' });
+		await insertMember({ ...active, dues_cents: 2500, dues_interval: 'month' });
+		await insertMember({ ...active, dues_cents: 30000, dues_interval: 'year' });
+		await insertMember({ ...active, dues_cents: 3000, dues_interval: 'month' });
+		await insertMember({ ...active, dues_cents: 36000, dues_interval: 'year' });
 		await insertMember({ ...active });
 		await insertMember({ legacy_billing: 1 });
 		await insertMember({ ...active, non_billable: 1, dues_cents: 5000, dues_interval: 'month' });
@@ -224,13 +226,14 @@ describe('Admin', () => {
 		const html = await (await get('/admin/metrics')).text();
 		expect(html).toContain('<h2 id="dues-volume">Membership dues volume</h2>');
 		expect(html).toContain('2 active paying members without tracked dues excluded');
+		expect(html).toContain('dues at or below $25/month (or $300/year)');
 		expect(html).toContain(
-			'aria-label="Membership dues volume: $160.00 per month across 6 members; Discounted: $120.00 per month (75.0%), 4 members; Full price: $40.00 per month (25.0%), 2 members"',
+			'aria-label="Membership dues volume: $230.00 per month across 8 members; Discounted: $170.00 per month (73.9%), 6 members; Full price: $60.00 per month (26.1%), 2 members"',
 		);
-		expect(html).toContain('<text class="admin-chart-total" x="90" y="88" text-anchor="middle">$160.00</text>');
-		expect(html).toContain('<th scope="row">Discounted</th><td>4</td><td>$120.00</td><td>75.0%</td>');
-		expect(html).toContain('<th scope="row">Full price</th><td>2</td><td>$40.00</td><td>25.0%</td>');
-		expect(html).toContain('<th scope="row">Total</th><td>6</td><td>$160.00</td><td>100.0%</td>');
+		expect(html).toContain('<text class="admin-chart-total" x="90" y="88" text-anchor="middle">$230.00</text>');
+		expect(html).toContain('<th scope="row">Discounted</th><td>6</td><td>$170.00</td><td>73.9%</td>');
+		expect(html).toContain('<th scope="row">Full price</th><td>2</td><td>$60.00</td><td>26.1%</td>');
+		expect(html).toContain('<th scope="row">Total</th><td>8</td><td>$230.00</td><td>100.0%</td>');
 	});
 
 	it('escapes editor content and preserves selected, checked, and empty field values', async () => {
