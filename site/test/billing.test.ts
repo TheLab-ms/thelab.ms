@@ -1,5 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { subscriptionDues } from '../src/billing.ts';
 import type { Member } from '../src/lib.ts';
 import {
 	addWaiver,
@@ -20,10 +21,102 @@ const roleURL = `https://discord.com/api/v10/guilds/${env.DISCORD_GUILD_ID}/memb
 const monthly = {
 	id: 'price_monthly',
 	type: 'recurring',
+	currency: 'usd',
+	unit_amount: 5000,
 	recurring: { interval: 'month', interval_count: 1 },
 	product: 'prod_member',
 };
 const list = (data: unknown[]) => ({ data, has_more: false });
+const duesPrice = (unit_amount: number, interval: 'month' | 'year' = 'month') => ({
+	unit_amount,
+	currency: 'usd',
+	recurring: { interval, interval_count: 1 },
+});
+const duesSubscription = (items: unknown[], extra: Record<string, unknown> = {}) => ({
+	id: 'sub_1',
+	status: 'active',
+	created: 1,
+	items: { data: items },
+	...extra,
+});
+
+describe('Membership dues calculation', () => {
+	it('sums recurring items with quantities for monthly and annual prices', () => {
+		expect(subscriptionDues(duesSubscription([{ quantity: 1, price: duesPrice(5000) }]))).toEqual({
+			cents: 5000,
+			interval: 'month',
+		});
+		expect(subscriptionDues(duesSubscription([{ quantity: 2, price: duesPrice(2500) }]))).toEqual({
+			cents: 5000,
+			interval: 'month',
+		});
+		expect(subscriptionDues(duesSubscription([{ quantity: 1, price: duesPrice(50000, 'year') }]))).toEqual({
+			cents: 50000,
+			interval: 'year',
+		});
+		expect(
+			subscriptionDues(duesSubscription([{ quantity: 1, price: duesPrice(4500) }], { status: 'past_due' })),
+		).toEqual({ cents: 4500, interval: 'month' });
+	});
+
+	it('applies percent and fixed-amount discounts without negative totals', () => {
+		const item = [{ quantity: 1, price: duesPrice(5000) }];
+		expect(subscriptionDues(duesSubscription(item, { discount: { coupon: { percent_off: 20 } } }))).toEqual({
+			cents: 4000,
+			interval: 'month',
+		});
+		expect(
+			subscriptionDues(duesSubscription(item, { discount: { coupon: { amount_off: 1000, currency: 'usd' } } })),
+		).toEqual({ cents: 4000, interval: 'month' });
+		expect(
+			subscriptionDues(
+				duesSubscription(item, { discounts: [{ coupon: { amount_off: 6000, currency: 'usd' } }] }),
+			),
+		).toEqual({ cents: 0, interval: 'month' });
+	});
+
+	it('returns null when the subscription cannot be represented as one supported interval', () => {
+		const item = (price: unknown) => duesSubscription([{ quantity: 1, price }]);
+		expect(subscriptionDues(undefined)).toBeNull();
+		expect(subscriptionDues(duesSubscription([]))).toBeNull();
+		expect(subscriptionDues(item({ ...duesPrice(5000), unit_amount: undefined }))).toBeNull();
+		expect(subscriptionDues(item({ ...duesPrice(5000), currency: 'eur' }))).toBeNull();
+		expect(
+			subscriptionDues(item({ ...duesPrice(5000), recurring: { interval: 'week', interval_count: 1 } })),
+		).toBeNull();
+		expect(
+			subscriptionDues(item({ ...duesPrice(5000), recurring: { interval: 'month', interval_count: 2 } })),
+		).toBeNull();
+		expect(
+			subscriptionDues(
+				duesSubscription([
+					{ quantity: 1, price: duesPrice(5000) },
+					{ quantity: 1, price: duesPrice(50000, 'year') },
+				]),
+			),
+		).toBeNull();
+		expect(
+			subscriptionDues(duesSubscription([{ quantity: 1, price: duesPrice(5000) }], { status: 'canceled' })),
+		).toBeNull();
+		expect(
+			subscriptionDues(
+				duesSubscription([{ quantity: 1, price: duesPrice(5000) }], { status: 'incomplete_expired' }),
+			),
+		).toBeNull();
+		expect(
+			subscriptionDues(
+				duesSubscription([{ quantity: 1, price: duesPrice(5000) }], { discount: { coupon: 'coupon_1' } }),
+			),
+		).toBeNull();
+		expect(
+			subscriptionDues(
+				duesSubscription([{ quantity: 1, price: duesPrice(5000) }], {
+					discount: { coupon: { percent_off: 101 } },
+				}),
+			),
+		).toBeNull();
+	});
+});
 
 describe('Checkout', () => {
 	let member: Member, cookie: string;
@@ -227,7 +320,7 @@ describe('Stripe webhooks', () => {
 		const calls = sync({
 			subscriptions: [
 				{ id: 'sub_old', status: 'canceled', created: 1 },
-				{ id: 'sub_1', status: 'active', created: 2 },
+				duesSubscription([{ quantity: 1, price: duesPrice(5000) }], { created: 2 }),
 			],
 		});
 		const response = await call(
@@ -244,13 +337,15 @@ describe('Stripe webhooks', () => {
 			stripe_subscription_state: 'active',
 			billing_name: 'Billing Name',
 			billing_email: 'billing@example.com',
+			dues_cents: 5000,
+			dues_interval: 'month',
 		});
 		expect(calls.map(c => `${c.method} ${c.url.split('?')[0]}`)).toContain(`PUT ${roleURL}`);
 	});
 
 	it('revokes the role when a subscription ends, even if the member left Discord', async () => {
 		await env.DB.prepare(
-			"UPDATE members SET stripe_customer_id = 'cus_1', stripe_subscription_state = 'active' WHERE member_id = ?",
+			"UPDATE members SET stripe_customer_id = 'cus_1', stripe_subscription_state = 'active', dues_cents = 5000, dues_interval = 'month' WHERE member_id = ?",
 		)
 			.bind(member.member_id)
 			.run();
@@ -263,12 +358,57 @@ describe('Stripe webhooks', () => {
 			await stripeEvent({ type: 'customer.subscription.deleted', data: { object: { customer: 'cus_1' } } }),
 		);
 		expect(response.status).toBe(204);
-		expect(await readMember(member.member_id)).toMatchObject({ stripe_subscription_state: 'canceled' });
+		expect(await readMember(member.member_id)).toMatchObject({
+			stripe_subscription_state: 'canceled',
+			dues_cents: null,
+			dues_interval: null,
+		});
 		expect(calls.at(-1)?.method).toBe('DELETE');
 		const event = await env.DB.prepare(
 			"SELECT details FROM member_events WHERE event_type = 'SubscriptionStatusChanged' ORDER BY id DESC",
 		).first();
 		expect(event).toEqual({ details: '{"from":"active","to":"canceled"}' });
+		const duesEvent = await env.DB.prepare(
+			"SELECT details FROM member_events WHERE event_type = 'DuesChanged' ORDER BY id DESC",
+		).first<{ details: string }>();
+		expect(JSON.parse(duesEvent?.details ?? '')).toEqual({
+			from_cents: 5000,
+			from_interval: 'month',
+			to_cents: null,
+			to_interval: null,
+		});
+	});
+
+	it('syncs discounted annual dues from the current subscription', async () => {
+		await env.DB.prepare("UPDATE members SET stripe_customer_id = 'cus_1' WHERE member_id = ?")
+			.bind(member.member_id)
+			.run();
+		sync({
+			subscriptions: [
+				duesSubscription([{ quantity: 2, price: duesPrice(12000, 'year') }], {
+					created: 2,
+					discount: { coupon: { percent_off: 25 } },
+				}),
+			],
+		});
+		const response = await call(
+			'/webhooks/stripe',
+			await stripeEvent({ type: 'customer.subscription.updated', data: { object: { customer: 'cus_1' } } }),
+		);
+		expect(response.status).toBe(204);
+		expect(await readMember(member.member_id)).toMatchObject({
+			dues_cents: 18000,
+			dues_interval: 'year',
+		});
+		const duesEvent = await env.DB.prepare(
+			"SELECT details FROM member_events WHERE event_type = 'DuesChanged' ORDER BY id DESC",
+		).first<{ details: string }>();
+		expect(JSON.parse(duesEvent?.details ?? '')).toEqual({
+			from_cents: null,
+			from_interval: null,
+			to_cents: 18000,
+			to_interval: 'year',
+		});
 	});
 
 	it('fails the delivery so Stripe retries when synchronization fails', async () => {
@@ -347,7 +487,11 @@ describe('Stripe webhooks', () => {
 					return { id: 'cus_1', name: 'Old customer' };
 				},
 			],
-			['GET', /\/v1\/subscriptions\?customer=cus_1/, list([{ id: 'sub_old', status: 'active' }])],
+			[
+				'GET',
+				/\/v1\/subscriptions\?customer=cus_1/,
+				list([duesSubscription([{ quantity: 1, price: duesPrice(5000) }])]),
+			],
 			['PUT', roleURL, new Response(null, { status: 204 })],
 		]);
 		const response = await call(
@@ -359,6 +503,8 @@ describe('Stripe webhooks', () => {
 			stripe_customer_id: 'cus_new',
 			stripe_subscription_id: 'sub_new',
 			stripe_subscription_state: 'canceled',
+			dues_cents: null,
+			dues_interval: null,
 		});
 		expect(calls.some(c => c.method === 'PUT')).toBe(false);
 	});

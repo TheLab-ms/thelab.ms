@@ -64,6 +64,10 @@ export function logError(event: string, error: unknown, context: Record<string, 
 export const discounts = ['', 'military', 'retired', 'firstResponder', 'student', 'family'] as const;
 export type Discount = (typeof discounts)[number];
 export const isDiscount = (value: unknown): value is Discount => discounts.some(discount => discount === value);
+export const duesIntervals = ['month', 'year'] as const;
+export type DuesInterval = (typeof duesIntervals)[number];
+export const isDuesInterval = (value: unknown): value is DuesInterval =>
+	duesIntervals.some(interval => interval === value);
 
 type Flag = 0 | 1;
 
@@ -92,6 +96,8 @@ export interface Member {
 	stripe_sync_version: number;
 	waiver_signed: Flag;
 	family_primary_id: string | null;
+	dues_cents: number | null;
+	dues_interval: DuesInterval | null;
 }
 
 export interface MemberEvent {
@@ -152,6 +158,8 @@ export interface CalendarRSVP {
 
 // Cents in, "$12.50" out; negative amounts keep their sign.
 export const formatMoney = (cents: number) => `${cents < 0 ? '-' : ''}$${(Math.abs(cents) / 100).toFixed(2)}`;
+export const formatDues = (cents: number | null, interval: DuesInterval | null) =>
+	cents === null || interval === null ? 'Not tracked' : `${formatMoney(cents)} / ${interval}`;
 
 export const WALLET_MAX_CENTS = 10000;
 
@@ -425,6 +433,9 @@ export interface Subscription {
 	id: string;
 	status: string;
 	created: number;
+	items?: unknown;
+	discount?: unknown;
+	discounts?: unknown;
 }
 
 export function selectCurrentSubscription(subscriptions: readonly Subscription[]) {

@@ -9,6 +9,7 @@ import {
 	isOngoingSubscription,
 	isRecord,
 	loginRedirect,
+	type DuesInterval,
 	type Member,
 	now,
 	origin,
@@ -103,8 +104,66 @@ export async function syncDiscordRole(env: Env, memberID: string) {
 	}
 }
 
+export interface Dues {
+	cents: number;
+	interval: DuesInterval;
+}
+
+// Exact pre-tax recurring charge after subscription discounts, or null when
+// the subscription's recurring prices cannot be represented by one interval.
+export function subscriptionDues(subscription: Subscription | undefined): Dues | null {
+	if (!subscription || !isOngoingSubscription(subscription.status)) return null;
+	const items = isRecord(subscription.items) && Array.isArray(subscription.items.data) ? subscription.items.data : [];
+	if (!items.length) return null;
+	let total = 0,
+		interval: DuesInterval | null = null;
+	for (const item of items) {
+		if (!isRecord(item)) return null;
+		const quantity = item.quantity ?? 1;
+		if (typeof quantity !== 'number' || !Number.isInteger(quantity) || quantity < 0) return null;
+		const price = item.price;
+		if (!isRecord(price) || price.currency !== 'usd') return null;
+		const recurring = isRecord(price.recurring) ? price.recurring : null;
+		const itemInterval =
+			recurring?.interval_count === 1 && (recurring.interval === 'month' || recurring.interval === 'year')
+				? recurring.interval
+				: null;
+		if (!itemInterval || (interval && interval !== itemInterval)) return null;
+		interval = itemInterval;
+		const unit = price.unit_amount;
+		if (typeof unit !== 'number' || !Number.isInteger(unit) || unit < 0) return null;
+		total += unit * quantity;
+	}
+	const rawDiscounts =
+		Array.isArray(subscription.discounts) && subscription.discounts.length
+			? subscription.discounts
+			: subscription.discount == null
+				? []
+				: [subscription.discount];
+	for (const discount of rawDiscounts) {
+		if (!isRecord(discount)) return null;
+		const coupon = discount.coupon;
+		if (!isRecord(coupon)) return null;
+		if (coupon.percent_off != null) {
+			const percent = coupon.percent_off;
+			if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) return null;
+			total = Math.round((total * (100 - percent)) / 100);
+		} else if (coupon.amount_off != null) {
+			const amount = coupon.amount_off;
+			if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 0) return null;
+			if (coupon.currency !== undefined && coupon.currency !== 'usd') return null;
+			total = Math.max(0, total - amount);
+		}
+	}
+	return interval ? { cents: total, interval } : null;
+}
+
 // Copies the customer's current subscription into D1 and applies the result.
-export async function syncMember(env: Env, member: Pick<Member, 'member_id' | 'stripe_customer_id'>) {
+export async function syncMember(
+	env: Env,
+	member: Pick<Member, 'member_id' | 'stripe_customer_id'>,
+	{ applyAccess = true }: { applyAccess?: boolean } = {},
+) {
 	const customer = member.stripe_customer_id;
 	const sync = await env.DB.prepare(`UPDATE members SET stripe_sync_version = stripe_sync_version + 1
     WHERE member_id = ? AND stripe_customer_id IS ? RETURNING stripe_sync_version`)
@@ -118,21 +177,43 @@ export async function syncMember(env: Env, member: Pick<Member, 'member_id' | 's
 			])
 		: [null, []];
 	const current = selectCurrentSubscription(subscriptions);
+	const dues = subscriptionDues(current);
 	const updated = await env.DB.prepare(`UPDATE members SET stripe_subscription_id = ?, stripe_subscription_state = ?,
-    billing_name = ?, billing_email = ? WHERE member_id = ? AND stripe_customer_id IS ? AND stripe_sync_version = ? RETURNING member_id`)
+    billing_name = ?, billing_email = ?, dues_cents = ?, dues_interval = ?
+    WHERE member_id = ? AND stripe_customer_id IS ? AND stripe_sync_version = ? RETURNING member_id`)
 		.bind(
 			current?.id || null,
 			current?.status || null,
 			billing?.name || '',
 			billing?.email || '',
+			dues?.cents ?? null,
+			dues?.interval ?? null,
 			member.member_id,
 			customer,
 			sync.stripe_sync_version,
 		)
 		.first();
 	if (!updated) return; // Superseded by a newer sync, deletion, or customer change.
+	if (!applyAccess) return;
 	await pushFobs(env);
 	await syncDiscordRole(env, member.member_id);
+}
+
+const DUES_BACKFILL_BATCH = 20;
+
+// Temporary one-time backfill: syncs Stripe billing fields without touching
+// door access or Discord roles, in member_id batches for safe resumption.
+export async function backfillMemberDues(env: Env, after = '') {
+	const { results } = await env.DB.prepare(`SELECT member_id, stripe_customer_id FROM members
+    WHERE stripe_customer_id IS NOT NULL AND member_id > ? ORDER BY member_id LIMIT ?`)
+		.bind(after, DUES_BACKFILL_BATCH + 1)
+		.all<Pick<Member, 'member_id' | 'stripe_customer_id'>>();
+	const members = results.slice(0, DUES_BACKFILL_BATCH);
+	for (const member of members) await syncMember(env, member, { applyAccess: false });
+	return {
+		synced: members.length,
+		next: results.length > DUES_BACKFILL_BATCH ? (members.at(-1)?.member_id ?? null) : null,
+	};
 }
 
 // Returns the Stripe customer whose members need a sync, and any statement to

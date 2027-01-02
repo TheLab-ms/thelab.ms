@@ -65,6 +65,8 @@ describe('Admin', () => {
 		expect(response.headers.get('Location')).toBe('/login?next=%2Fadmin%2Fevents%3Fpage%3D2');
 		response = await call('/admin/metrics');
 		expect(response.headers.get('Location')).toBe('/login?next=%2Fadmin%2Fmetrics');
+		response = await call('/admin/backfill-dues');
+		expect(response.headers.get('Location')).toBe('/login?next=%2Fadmin%2Fbackfill-dues');
 		response = await call('/admin', { headers: { Cookie: await session(adminID) } });
 		expect(response.status).toBe(403);
 		response = await call('/admin/metrics', { headers: { Cookie: await session(adminID) } });
@@ -320,6 +322,8 @@ describe('Admin', () => {
 			stripe_customer_id: 'cus_old',
 			stripe_subscription_id: 'sub_old',
 			stripe_subscription_state: 'active',
+			dues_cents: 5000,
+			dues_interval: 'month',
 		});
 		const calls = mockFetch([
 			guildMember('555555555555555555'),
@@ -327,7 +331,28 @@ describe('Admin', () => {
 			[
 				'GET',
 				/\/v1\/subscriptions\?customer=cus_new/,
-				{ data: [{ id: 'sub_new', status: 'active', created: 1 }], has_more: false },
+				{
+					data: [
+						{
+							id: 'sub_new',
+							status: 'active',
+							created: 1,
+							items: {
+								data: [
+									{
+										quantity: 1,
+										price: {
+											currency: 'usd',
+											unit_amount: 6000,
+											recurring: { interval: 'month', interval_count: 1 },
+										},
+									},
+								],
+							},
+						},
+					],
+					has_more: false,
+				},
 			],
 			role('DELETE', '333333333333333333'),
 			role('PUT', '555555555555555555'),
@@ -344,6 +369,8 @@ describe('Admin', () => {
 			stripe_subscription_id: 'sub_new',
 			stripe_subscription_state: 'active',
 			billing_name: 'New Billing',
+			dues_cents: 6000,
+			dues_interval: 'month',
 		});
 		expect(
 			calls
@@ -352,6 +379,113 @@ describe('Admin', () => {
 		).toEqual(['DELETE 333', 'PUT 555']);
 		quiet();
 		expect((await save((await readMember(member.member_id))!, { discord_user_id: '' })).status).toBe(400);
+	});
+
+	it('clears Stripe billing details and dues when a customer is unlinked', async () => {
+		mockFetch();
+		const member = await insertMember({
+			stripe_customer_id: 'cus_old',
+			stripe_subscription_id: 'sub_old',
+			stripe_subscription_state: 'active',
+			billing_name: 'Old Billing',
+			billing_email: 'old@example.com',
+			dues_cents: 5000,
+			dues_interval: 'month',
+		});
+		expect((await save(member, { stripe_customer_id: '' })).status).toBe(303);
+		expect(await readMember(member.member_id)).toMatchObject({
+			stripe_customer_id: null,
+			stripe_subscription_id: null,
+			stripe_subscription_state: null,
+			billing_name: '',
+			billing_email: '',
+			dues_cents: null,
+			dues_interval: null,
+		});
+	});
+
+	it('shows membership dues and records their history', async () => {
+		mockFetch();
+		const member = await insertMember({ name_override: 'Maker' });
+		let html = await (await get(`/admin/members/${member.member_id}`)).text();
+		expect(html).toContain('<dt>Membership dues</dt><dd>Not tracked</dd>');
+		const update = (cents: number | null, interval: string | null) =>
+			env.DB.prepare('UPDATE members SET dues_cents = ?, dues_interval = ? WHERE member_id = ?')
+				.bind(cents, interval, member.member_id)
+				.run();
+		await update(5000, 'month');
+		html = await (await get(`/admin/members/${member.member_id}`)).text();
+		expect(html).toContain('<dt>Membership dues</dt><dd>$50.00 / month</dd>');
+		await update(50000, 'year');
+		html = await (await get(`/admin/members/${member.member_id}/events?event_type=DuesChanged`)).text();
+		expect(html).toContain('2 events.');
+		expect(html).toContain('Membership dues changed');
+		expect(html).toContain('$50.00 / month → $500.00 / year');
+		await update(null, null);
+		html = await (await get(`/admin/members/${member.member_id}/events?event_type=DuesChanged`)).text();
+		expect(html).toContain('$500.00 / year → Not tracked');
+	});
+
+	it('backfills dues in admin-only batches without access side effects', async () => {
+		const ids = Array.from({ length: 21 }, (_, i) => (i + 1).toString(16).padStart(32, '0'));
+		for (const [i, member_id] of ids.entries())
+			await insertMember({ member_id, stripe_customer_id: `cus_${i + 1}` });
+		await insertMember({ member_id: 'f'.repeat(32), email: 'no-stripe@example.com' });
+		mockFetch([
+			['GET', /\/v1\/customers\/cus_\d+$/, url => ({ id: url.split('/').at(-1) })],
+			[
+				'GET',
+				/\/v1\/subscriptions\?customer=cus_\d+/,
+				{
+					data: [
+						{
+							id: 'sub_1',
+							status: 'active',
+							items: {
+								data: [
+									{
+										quantity: 1,
+										price: {
+											currency: 'usd',
+											unit_amount: 5000,
+											recurring: { interval: 'month', interval_count: 1 },
+										},
+									},
+								],
+							},
+						},
+					],
+					has_more: false,
+				},
+			],
+		]);
+		let html = await (await get('/admin/backfill-dues')).text();
+		expect(html).toContain('Start backfill');
+		let response = await call('/admin/backfill-dues', post({}, { Cookie: cookie }));
+		html = await response.text();
+		expect(html).toContain('Synced 20 members.');
+		expect(html).toContain(`name="after" value="${ids[19]}"`);
+		expect(html).toContain('data-backfill');
+		expect((await readMember(ids[0]!))?.dues_cents).toBe(5000);
+		expect((await readMember(ids[20]!))?.dues_cents).toBeNull();
+		response = await call('/admin/backfill-dues', post({ after: ids[19]! }, { Cookie: cookie }));
+		html = await response.text();
+		expect(html).toContain('Synced 1 member.');
+		expect(html).toContain('Membership dues backfill complete.');
+		expect((await readMember(ids[20]!))?.dues_cents).toBe(5000);
+		expect((await readMember('f'.repeat(32)))?.dues_cents).toBeNull();
+		expect(await count("SELECT COUNT(*) AS n FROM member_events WHERE event_type = 'DuesChanged'")).toBe(21);
+		const event = await env.DB.prepare(
+			"SELECT details FROM member_events WHERE member_id = ? AND event_type = 'DuesChanged'",
+		)
+			.bind(ids[0])
+			.first<{ details: string }>();
+		expect(JSON.parse(event?.details ?? '')).toEqual({
+			from_cents: null,
+			from_interval: null,
+			to_cents: 5000,
+			to_interval: 'month',
+		});
 	});
 
 	it('prevents an old admin form from unlinking a newly completed payment', async () => {

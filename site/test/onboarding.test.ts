@@ -52,6 +52,8 @@ interface Subscription {
 	customer: string | null;
 	status: string;
 	created?: number;
+	items?: { data: { quantity: number; price: object }[] };
+	discount?: object;
 }
 
 // Stateful provider replies exercise the handoffs between real Worker routes
@@ -124,6 +126,8 @@ function providers() {
 						id: annual ? 'price_yearly' : 'price_monthly',
 						type: 'recurring',
 						product: 'prod_member',
+						currency: 'usd',
+						unit_amount: annual ? 50000 : 5000,
 						recurring: { interval: annual ? 'year' : 'month', interval_count: 1 },
 					},
 				]);
@@ -132,7 +136,14 @@ function providers() {
 		[
 			'GET',
 			/\/v1\/coupons\?/,
-			list([{ id: 'coupon_student', valid: true, metadata: { discountTypes: 'student' } }]),
+			list([
+				{
+					id: 'coupon_student',
+					valid: true,
+					percent_off: 10,
+					metadata: { discountTypes: 'student' },
+				},
+			]),
 		],
 		[
 			'POST',
@@ -221,6 +232,24 @@ function pay(checkout: Checkout) {
 		customer: checkout.customer,
 		status: 'active',
 		created: 1,
+		items: {
+			data: [
+				{
+					quantity: 1,
+					price: {
+						currency: 'usd',
+						unit_amount: checkout.metadata.thelab_price_id === 'price_yearly' ? 50000 : 5000,
+						recurring: {
+							interval: checkout.metadata.thelab_price_id === 'price_yearly' ? 'year' : 'month',
+							interval_count: 1,
+						},
+					},
+				},
+			],
+		},
+		...(checkout.metadata.thelab_coupon_id === 'coupon_student'
+			? { discount: { coupon: { percent_off: 10 } } }
+			: {}),
 	};
 	subscriptions.push(subscription);
 	customers.find(customer => customer.id === checkout.customer)!.name = 'New Maker';
@@ -292,6 +321,8 @@ describe('Member onboarding across services', () => {
 			stripe_subscription_state: 'active',
 			billing_name: 'New Maker',
 			fob_id: 123,
+			dues_cents: 5000,
+			dues_interval: 'month',
 		});
 		const events = await env.DB.prepare('SELECT COUNT(*) AS n FROM member_events').first();
 		await deliver('checkout.session.completed', checkouts[0]);
@@ -302,6 +333,7 @@ describe('Member onboarding across services', () => {
 		expect(roles.has(env.DISCORD_ROLE_ID)).toBe(false);
 		expect(edge.fobs).toEqual([]);
 		expect((await request('/machines/data', { headers })).status).toBe(403);
+		expect(await readMember(member.member_id)).toMatchObject({ dues_cents: null, dues_interval: null });
 	});
 
 	it('joins an admin-created, discounted membership after paying and signing the public waiver', async () => {
@@ -356,6 +388,8 @@ describe('Member onboarding across services', () => {
 			stripe_subscription_state: 'active',
 			bill_annually: 1,
 			discount_type: 'student',
+			dues_cents: 45000,
+			dues_interval: 'year',
 		});
 		expect(await count('SELECT COUNT(*) AS n FROM members')).toBe(1);
 		expect((await env.DB.prepare('SELECT member_id FROM waivers').first())?.member_id).toBe(member.member_id);

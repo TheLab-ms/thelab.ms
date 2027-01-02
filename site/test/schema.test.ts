@@ -11,7 +11,7 @@ import type {
 	MemberLoginLink,
 	WalletEntry,
 } from '../src/lib.ts';
-import { resetDB } from './helpers.ts';
+import { insertMember, resetDB } from './helpers.ts';
 
 // The compiler derives each expected column from the row type, so these maps
 // always describe src/lib.ts; the test then compares them with the migrations.
@@ -44,6 +44,8 @@ const tables = {
 		stripe_sync_version: 'NOT NULL INTEGER',
 		waiver_signed: 'NOT NULL INTEGER',
 		family_primary_id: 'NULL TEXT',
+		dues_cents: 'NULL INTEGER',
+		dues_interval: 'NULL TEXT',
 	} satisfies Columns<Member>,
 	member_events: {
 		id: 'NOT NULL INTEGER',
@@ -114,6 +116,34 @@ describe('Row types', () => {
 	});
 });
 
+describe('Membership dues migration', () => {
+	beforeAll(resetDB);
+
+	it('records dues changes and enforces stored values', async () => {
+		const member = await insertMember({});
+		const update = (cents: number | null, interval: string | null) =>
+			env.DB.prepare('UPDATE members SET dues_cents = ?, dues_interval = ? WHERE member_id = ?')
+				.bind(cents, interval, member.member_id)
+				.run();
+		await update(5000, 'month');
+		await update(5000, 'month');
+		await update(null, null);
+		const events = (
+			await env.DB.prepare(
+				"SELECT details FROM member_events WHERE member_id = ? AND event_type = 'DuesChanged' ORDER BY id",
+			)
+				.bind(member.member_id)
+				.all<{ details: string }>()
+		).results;
+		expect(events.map(event => JSON.parse(event.details))).toEqual([
+			{ from_cents: null, from_interval: null, to_cents: 5000, to_interval: 'month' },
+			{ from_cents: 5000, from_interval: 'month', to_cents: null, to_interval: null },
+		]);
+		await expect(update(-1, 'month')).rejects.toThrow();
+		await expect(update(5000, 'week')).rejects.toThrow();
+	});
+});
+
 describe('Conway notes migration', () => {
 	beforeAll(async () => {
 		await reset();
@@ -151,7 +181,9 @@ describe('Conway notes migration', () => {
 		await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 		const after = (await env.DB.prepare(select).all<Member>()).results;
 		expect(after.map(member => member.notes)).toEqual(cases.map(([, notes]) => notes));
-		expect(after.map(({ notes: _, ...rest }) => rest)).toEqual(before.map(({ notes: _, ...rest }) => rest));
+		const unchanged = ({ notes: _, dues_cents: __, dues_interval: ___, ...rest }: Member) => rest;
+		expect(after.map(unchanged)).toEqual(before.map(unchanged));
+		expect(after.every(member => member.dues_cents === null && member.dues_interval === null)).toBe(true);
 	});
 });
 

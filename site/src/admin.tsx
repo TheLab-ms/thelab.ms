@@ -6,9 +6,11 @@ import {
 	discordID,
 	discounts,
 	fobEnabledSQL,
+	formatDues,
 	formatMoney,
 	grantsMembership,
 	isDiscount,
+	isDuesInterval,
 	logError,
 	loginRedirect,
 	memberName,
@@ -24,7 +26,7 @@ import {
 	type Member,
 	type MemberEvent,
 } from './lib.ts';
-import { checkoutLink, setDiscordRole, syncDiscordRole, syncMember } from './billing.ts';
+import { backfillMemberDues, checkoutLink, setDiscordRole, syncDiscordRole, syncMember } from './billing.ts';
 import { pushFobs } from './edge.tsx';
 import { adjustWallet } from './wallet.tsx';
 import { devAuth } from './dev.tsx';
@@ -498,6 +500,7 @@ const eventTypes = {
 	StripeCustomerChanged: 'Stripe customer changed',
 	StripeSubscriptionChanged: 'Stripe subscription changed',
 	SubscriptionStatusChanged: 'Subscription status changed',
+	DuesChanged: 'Membership dues changed',
 	WalletTopUp: 'Wallet top-up',
 	WalletCharge: 'Wallet charge',
 } as const;
@@ -533,6 +536,11 @@ function eventDetails(event: MemberEvent) {
 				{side(details.from, details.from_name)} → {side(details.to, details.to_name)}
 			</>
 		);
+	}
+	if (type === 'DuesChanged') {
+		const dues = (cents: unknown, interval: unknown) =>
+			typeof cents === 'number' && isDuesInterval(interval) ? formatDues(cents, interval) : 'Not tracked';
+		return `${dues(details.from_cents, details.from_interval)} → ${dues(details.to_cents, details.to_interval)}`;
 	}
 	if (type === 'WalletTopUp' || type === 'WalletCharge') {
 		const item = typeof details.item === 'string' && details.item ? `${details.item} · ` : '';
@@ -841,7 +849,7 @@ async function updateMember(env: Env, member: AdminMember, form: Form) {
 		updated =
 			await env.DB.prepare(`UPDATE members SET discord_user_id = ?, ${discordChanged ? "discord_username = ?, discord_email = ''," : ''}
       name_override = ?, notes = ?, bill_annually = ?, discount_type = ?, family_primary_id = ?, fob_id = ?, non_billable = ?, legacy_billing = ?,
-      stripe_customer_id = ?, ${customerChanged ? "stripe_subscription_id = NULL, stripe_subscription_state = NULL, billing_name = '', billing_email = ''," : ''}
+      stripe_customer_id = ?, ${customerChanged ? "stripe_subscription_id = NULL, stripe_subscription_state = NULL, dues_cents = NULL, dues_interval = NULL, billing_name = '', billing_email = ''," : ''}
       metadata_version = metadata_version + 1 WHERE member_id = ? AND metadata_version = ? RETURNING *`)
 				.bind(
 					value.discord_user_id,
@@ -917,6 +925,7 @@ async function editor(
 		['Discord email', member.discord_email],
 		['Billing name (Stripe)', member.billing_name],
 		['Billing email (Stripe)', member.billing_email],
+		['Membership dues', formatDues(member.dues_cents, member.dues_interval)],
 		['Wallet balance', formatMoney(balance)],
 	] as const;
 	const path = memberPath(member);
@@ -1147,6 +1156,57 @@ async function editor(
 	);
 }
 
+// Temporary one-time backfill page. Remove after running it once in production.
+function backfillStartPage() {
+	return page(
+		'Backfill membership dues',
+		<>
+			<p>
+				Syncs membership dues from Stripe for every member with a linked Stripe customer, in batches, without
+				changing Discord roles or door access.
+			</p>
+			<form method="post" action="/admin/backfill-dues" class="admin-form">
+				<div class="admin-actions">
+					<button class="btn btn-primary" type="submit">
+						Start backfill
+					</button>
+				</div>
+			</form>
+		</>,
+		{ admin: true, adminSection: 'members' },
+	);
+}
+
+async function backfillDuesPage(env: Env, after: string) {
+	const result = await backfillMemberDues(env, after);
+	return page(
+		'Backfill membership dues',
+		result.next ? (
+			<>
+				<p>
+					Synced {result.synced} member{result.synced === 1 ? '' : 's'}. Continuing automatically…
+				</p>
+				<form method="post" action="/admin/backfill-dues" data-backfill>
+					<input type="hidden" name="after" value={result.next} />
+					<button class="btn btn-primary" type="submit">
+						Continue
+					</button>
+				</form>
+			</>
+		) : (
+			<>
+				<p>
+					Synced {result.synced} member{result.synced === 1 ? '' : 's'}. Membership dues backfill complete.
+				</p>
+				<p>
+					<a href="/admin">Back to members</a>
+				</p>
+			</>
+		),
+		{ admin: true, adminSection: 'members' },
+	);
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // Routing
 // ────────────────────────────────────────────────────────────────────────
@@ -1162,6 +1222,11 @@ export async function adminRequest(request: Request, env: Env) {
 	const path = url.pathname.replace(/\/$/, '');
 	const route = `${request.method} ${path}`;
 	if (route === 'GET /admin') return memberList(url, env);
+	if (route === 'GET /admin/backfill-dues') return backfillStartPage();
+	if (route === 'POST /admin/backfill-dues') {
+		const form = await readForm(request);
+		return backfillDuesPage(env, form.after ?? '');
+	}
 	if (route === 'GET /admin/metrics') return metricsPage(env);
 	if (route === 'GET /admin/events') return history(url, env);
 	if (route === 'GET /admin/members/new') return newMemberForm(env);

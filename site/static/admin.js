@@ -22,3 +22,7 @@ if (search) {
 			select.disabled = search.value.trim() !== '';
 	});
 }
+
+// Temporary: advance the one-time membership dues backfill batch by batch.
+const backfill = /** @type {HTMLFormElement | null} */ (document.querySelector('form[data-backfill]'));
+if (backfill) backfill.requestSubmit();
