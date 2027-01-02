@@ -68,7 +68,14 @@ interface Elements {
 		formaction?: Optional<string>;
 		disabled?: Optional<boolean>;
 	};
-	circle: { cx: Numeric; cy: Numeric; r: Numeric };
+	circle: {
+		cx: Numeric;
+		cy: Numeric;
+		r: Numeric;
+		pathLength?: Numeric;
+		'stroke-dasharray'?: Optional<string>;
+		'stroke-dashoffset'?: Optional<Numeric>;
+	};
 	details: { open?: Optional<boolean> };
 	form: { method: 'get' | 'post'; action: string };
 	g: { transform?: Optional<string> };

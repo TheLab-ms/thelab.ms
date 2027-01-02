@@ -1,7 +1,16 @@
 // Admin metrics: door visits and paying membership over the recent past.
 import { Temporal } from '@js-temporal/polyfill';
 import { Fragment, h } from './html.ts';
-import { grantsMembership, isRecord, memberName, memberPath, now, type Member, type MemberEvent } from './lib.ts';
+import {
+	formatMoney,
+	grantsMembership,
+	isRecord,
+	memberName,
+	memberPath,
+	now,
+	type Member,
+	type MemberEvent,
+} from './lib.ts';
 import { page } from './page.tsx';
 import { devAuth } from './dev.tsx';
 import { EVENT_ZONE } from './recurrence.ts';
@@ -259,6 +268,132 @@ function lineChart(points: readonly Point[], label: string) {
 	);
 }
 
+// Membership is discounted when metadata says so, or when dues are at or below
+// $15/month (or the $180/year equivalent) despite missing discount metadata.
+const DISCOUNTED_DUES_ANNUAL_CENTS = 1500 * 12;
+
+type DuesGroupKey = 'discounted' | 'full-price';
+
+interface DuesGroup {
+	key: DuesGroupKey;
+	label: string;
+	members: number;
+	annualCents: number;
+}
+
+function membershipDuesVolume(members: readonly Member[]) {
+	const groups: Record<DuesGroupKey, { members: number; annualCents: number }> = {
+		discounted: { members: 0, annualCents: 0 },
+		'full-price': { members: 0, annualCents: 0 },
+	};
+	let excluded = 0;
+	for (const member of members) {
+		if (!pays(member)) continue;
+		if (member.dues_cents === null || member.dues_interval === null) {
+			excluded++;
+			continue;
+		}
+		const annualCents = member.dues_interval === 'month' ? member.dues_cents * 12 : member.dues_cents;
+		const key: DuesGroupKey =
+			member.discount_type !== '' || annualCents <= DISCOUNTED_DUES_ANNUAL_CENTS ? 'discounted' : 'full-price';
+		groups[key].members++;
+		groups[key].annualCents += annualCents;
+	}
+	return { groups, excluded };
+}
+
+const formatMonthlyDues = (annualCents: number) => formatMoney(Math.round(annualCents / 12));
+const duesShare = (part: number, total: number) => (total > 0 ? `${((part / total) * 100).toFixed(1)}%` : '0.0%');
+const pluralMembers = (count: number) => `${count} member${count === 1 ? '' : 's'}`;
+
+function duesDonut(groups: readonly DuesGroup[], totalAnnualCents: number) {
+	const totalMembers = groups.reduce((sum, group) => sum + group.members, 0);
+	const description = groups
+		.map(
+			group =>
+				`${group.label}: ${formatMonthlyDues(group.annualCents)} per month (${duesShare(group.annualCents, totalAnnualCents)}), ${pluralMembers(group.members)}`,
+		)
+		.join('; ');
+	let offset = 0;
+	const segments = groups.flatMap(group => {
+		const share = totalAnnualCents > 0 ? (group.annualCents / totalAnnualCents) * 100 : 0;
+		if (share <= 0) return [];
+		const start = offset;
+		offset += share;
+		return [
+			<circle
+				class={`admin-chart-donut-segment admin-chart-donut-segment--${group.key}`}
+				cx={90}
+				cy={90}
+				r={68}
+				pathLength={100}
+				stroke-dasharray={`${share} ${100 - share}`}
+				stroke-dashoffset={-start}
+			>
+				<title>
+					{`${group.label}: ${formatMonthlyDues(group.annualCents)} per month (${duesShare(group.annualCents, totalAnnualCents)})`}
+				</title>
+			</circle>,
+		];
+	});
+	return (
+		<svg
+			viewBox="0 0 180 180"
+			class="admin-chart admin-chart-donut"
+			role="img"
+			aria-label={`Membership dues volume: ${formatMonthlyDues(totalAnnualCents)} per month across ${pluralMembers(totalMembers)}; ${description}`}
+		>
+			<g transform="rotate(-90 90 90)">
+				<circle class="admin-chart-donut-track" cx={90} cy={90} r={68} />
+				{segments}
+			</g>
+			<text class="admin-chart-total" x={90} y={88} text-anchor="middle">
+				{formatMonthlyDues(totalAnnualCents)}
+			</text>
+			<text class="admin-chart-total-label" x={90} y={104} text-anchor="middle">
+				per month
+			</text>
+		</svg>
+	);
+}
+
+function duesDataTable(groups: readonly DuesGroup[], totalAnnualCents: number) {
+	const totalMembers = groups.reduce((sum, group) => sum + group.members, 0);
+	return (
+		<details class="admin-metrics-data">
+			<summary>Show exact numbers</summary>
+			<section class="admin-table admin-metrics-data-table" aria-label="Membership dues volume" tabindex="0">
+				<table>
+					<thead>
+						<tr>
+							<th scope="col">Rate</th>
+							<th scope="col">Members</th>
+							<th scope="col">Monthly equivalent</th>
+							<th scope="col">Share</th>
+						</tr>
+					</thead>
+					<tbody>
+						{groups.map(group => (
+							<tr>
+								<th scope="row">{group.label}</th>
+								<td>{group.members}</td>
+								<td>{formatMonthlyDues(group.annualCents)}</td>
+								<td>{duesShare(group.annualCents, totalAnnualCents)}</td>
+							</tr>
+						))}
+						<tr>
+							<th scope="row">Total</th>
+							<td>{totalMembers}</td>
+							<td>{formatMonthlyDues(totalAnnualCents)}</td>
+							<td>{totalAnnualCents > 0 ? '100.0%' : '0.0%'}</td>
+						</tr>
+					</tbody>
+				</table>
+			</section>
+		</details>
+	);
+}
+
 function dataTable(label: string, valueTitle: string, points: readonly Point[]) {
 	return (
 		<details class="admin-metrics-data">
@@ -417,6 +552,16 @@ export async function metricsPage(env: Env) {
 	const todayVisitors = dailyPoints.at(-1)?.value ?? 0;
 	const monthVisitors = monthlyPoints.at(-1)?.value ?? 0;
 	const activeCount = activePoints.at(-1)?.value ?? 0;
+	const duesVolume = membershipDuesVolume(members);
+	const duesGroups: DuesGroup[] = [
+		{ key: 'discounted', label: 'Discounted', ...duesVolume.groups.discounted },
+		{ key: 'full-price', label: 'Full price', ...duesVolume.groups['full-price'] },
+	];
+	const duesTotalAnnual = duesVolume.groups.discounted.annualCents + duesVolume.groups['full-price'].annualCents;
+	const duesTotalMembers = duesGroups.reduce((sum, group) => sum + group.members, 0);
+	const excludedDues = duesVolume.excluded
+		? ` · ${duesVolume.excluded} active paying member${duesVolume.excluded === 1 ? '' : 's'} without tracked dues excluded`
+		: '';
 
 	return page(
 		'Metrics',
@@ -451,6 +596,35 @@ export async function metricsPage(env: Env) {
 				<p class="admin-help">Last 30 days · includes legacy billing and excludes non-billable members</p>
 				{lineChart(activePoints, 'Active paying members over the last 30 days')}
 				{dataTable('Active paying members', 'Active paying members', activePoints)}
+			</section>
+			<section class="admin-section" aria-labelledby="dues-volume">
+				<h2 id="dues-volume">Membership dues volume</h2>
+				<p class="admin-help">
+					Active paying members with tracked dues · shown per month; annual dues divided by 12 · discounted
+					means an explicit discount or dues at or below $15/month (or $180/year)
+					{excludedDues}
+				</p>
+				{duesTotalMembers > 0 ? (
+					<>
+						<div class="admin-chart-composition">
+							{duesDonut(duesGroups, duesTotalAnnual)}
+							<div class="admin-chart-legend">
+								{duesGroups.map(group => (
+									<div class="admin-chart-legend-item">
+										<span class={`admin-chart-swatch admin-chart-swatch--${group.key}`} />
+										<span>
+											<strong class="admin-chart-legend-label">{group.label}</strong>{' '}
+											{`${formatMonthlyDues(group.annualCents)} / month · ${duesShare(group.annualCents, duesTotalAnnual)} · ${pluralMembers(group.members)}`}
+										</span>
+									</div>
+								))}
+							</div>
+						</div>
+						{duesDataTable(duesGroups, duesTotalAnnual)}
+					</>
+				) : (
+					<p class="admin-help">No active paying members have tracked membership dues.</p>
+				)}
 			</section>
 			<section class="admin-section" aria-labelledby="joined-dropped">
 				<h2 id="joined-dropped">Joined and dropped members</h2>
