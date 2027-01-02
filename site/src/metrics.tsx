@@ -286,6 +286,56 @@ const formatMonthlyDues = (annualCents: number) => formatMoney(Math.round(annual
 const duesShare = (part: number, total: number) => (total > 0 ? `${((part / total) * 100).toFixed(1)}%` : '0.0%');
 const pluralMembers = (count: number) => `${count} member${count === 1 ? '' : 's'}`;
 
+interface DonutSegment {
+	key: DuesGroupKey;
+	label: string;
+	value: number;
+	title: string;
+}
+
+function donutChart(
+	segmentsInput: readonly DonutSegment[],
+	total: number,
+	ariaLabel: string,
+	centerValue: string,
+	centerLabel: string,
+) {
+	let offset = 0;
+	const segments = segmentsInput.flatMap(segment => {
+		const share = total > 0 ? (segment.value / total) * 100 : 0;
+		if (share <= 0) return [];
+		const start = offset;
+		offset += share;
+		return [
+			<circle
+				class={`admin-chart-donut-segment admin-chart-donut-segment--${segment.key}`}
+				cx={90}
+				cy={90}
+				r={68}
+				pathLength={100}
+				stroke-dasharray={`${share} ${100 - share}`}
+				stroke-dashoffset={-start}
+			>
+				<title>{segment.title}</title>
+			</circle>,
+		];
+	});
+	return (
+		<svg viewBox="0 0 180 180" class="admin-chart admin-chart-donut" role="img" aria-label={ariaLabel}>
+			<g transform="rotate(-90 90 90)">
+				<circle class="admin-chart-donut-track" cx={90} cy={90} r={68} />
+				{segments}
+			</g>
+			<text class="admin-chart-total" x={90} y={88} text-anchor="middle">
+				{centerValue}
+			</text>
+			<text class="admin-chart-total-label" x={90} y={104} text-anchor="middle">
+				{centerLabel}
+			</text>
+		</svg>
+	);
+}
+
 function duesDonut(groups: readonly DuesGroup[], totalAnnualCents: number) {
 	const totalMembers = groups.reduce((sum, group) => sum + group.members, 0);
 	const description = groups
@@ -294,46 +344,36 @@ function duesDonut(groups: readonly DuesGroup[], totalAnnualCents: number) {
 				`${group.label}: ${formatMonthlyDues(group.annualCents)} per month (${duesShare(group.annualCents, totalAnnualCents)}), ${pluralMembers(group.members)}`,
 		)
 		.join('; ');
-	let offset = 0;
-	const segments = groups.flatMap(group => {
-		const share = totalAnnualCents > 0 ? (group.annualCents / totalAnnualCents) * 100 : 0;
-		if (share <= 0) return [];
-		const start = offset;
-		offset += share;
-		return [
-			<circle
-				class={`admin-chart-donut-segment admin-chart-donut-segment--${group.key}`}
-				cx={90}
-				cy={90}
-				r={68}
-				pathLength={100}
-				stroke-dasharray={`${share} ${100 - share}`}
-				stroke-dashoffset={-start}
-			>
-				<title>
-					{`${group.label}: ${formatMonthlyDues(group.annualCents)} per month (${duesShare(group.annualCents, totalAnnualCents)})`}
-				</title>
-			</circle>,
-		];
-	});
-	return (
-		<svg
-			viewBox="0 0 180 180"
-			class="admin-chart admin-chart-donut"
-			role="img"
-			aria-label={`Membership dues volume: ${formatMonthlyDues(totalAnnualCents)} per month across ${pluralMembers(totalMembers)}; ${description}`}
-		>
-			<g transform="rotate(-90 90 90)">
-				<circle class="admin-chart-donut-track" cx={90} cy={90} r={68} />
-				{segments}
-			</g>
-			<text class="admin-chart-total" x={90} y={88} text-anchor="middle">
-				{formatMonthlyDues(totalAnnualCents)}
-			</text>
-			<text class="admin-chart-total-label" x={90} y={104} text-anchor="middle">
-				per month
-			</text>
-		</svg>
+	return donutChart(
+		groups.map(group => ({
+			key: group.key,
+			label: group.label,
+			value: group.annualCents,
+			title: `${group.label}: ${formatMonthlyDues(group.annualCents)} per month (${duesShare(group.annualCents, totalAnnualCents)})`,
+		})),
+		totalAnnualCents,
+		`Membership dues volume: ${formatMonthlyDues(totalAnnualCents)} per month across ${pluralMembers(totalMembers)}; ${description}`,
+		formatMonthlyDues(totalAnnualCents),
+		'per month',
+	);
+}
+
+function memberCountDonut(groups: readonly DuesGroup[]) {
+	const totalMembers = groups.reduce((sum, group) => sum + group.members, 0);
+	const description = groups
+		.map(group => `${group.label}: ${pluralMembers(group.members)} (${duesShare(group.members, totalMembers)})`)
+		.join('; ');
+	return donutChart(
+		groups.map(group => ({
+			key: group.key,
+			label: group.label,
+			value: group.members,
+			title: `${group.label}: ${pluralMembers(group.members)} (${duesShare(group.members, totalMembers)})`,
+		})),
+		totalMembers,
+		`Discounted vs non-discounted members: ${pluralMembers(totalMembers)}; ${description}`,
+		String(totalMembers),
+		totalMembers === 1 ? 'member' : 'members',
 	);
 }
 
@@ -576,18 +616,34 @@ export async function metricsPage(env: Env) {
 				</p>
 				{duesTotalMembers > 0 ? (
 					<>
-						<div class="admin-chart-composition">
-							{duesDonut(duesGroups, duesTotalAnnual)}
-							<div class="admin-chart-legend">
-								{duesGroups.map(group => (
-									<div class="admin-chart-legend-item">
-										<span class={`admin-chart-swatch admin-chart-swatch--${group.key}`} />
-										<span>
-											<strong class="admin-chart-legend-label">{group.label}</strong>{' '}
-											{`${formatMonthlyDues(group.annualCents)} / month · ${duesShare(group.annualCents, duesTotalAnnual)} · ${pluralMembers(group.members)}`}
-										</span>
-									</div>
-								))}
+						<div class="admin-chart-compositions">
+							<div class="admin-chart-composition">
+								{duesDonut(duesGroups, duesTotalAnnual)}
+								<div class="admin-chart-legend">
+									{duesGroups.map(group => (
+										<div class="admin-chart-legend-item">
+											<span class={`admin-chart-swatch admin-chart-swatch--${group.key}`} />
+											<span>
+												<strong class="admin-chart-legend-label">{group.label}</strong>{' '}
+												{`${formatMonthlyDues(group.annualCents)} / month · ${duesShare(group.annualCents, duesTotalAnnual)} · ${pluralMembers(group.members)}`}
+											</span>
+										</div>
+									))}
+								</div>
+							</div>
+							<div class="admin-chart-composition">
+								{memberCountDonut(duesGroups)}
+								<div class="admin-chart-legend">
+									{duesGroups.map(group => (
+										<div class="admin-chart-legend-item">
+											<span class={`admin-chart-swatch admin-chart-swatch--${group.key}`} />
+											<span>
+												<strong class="admin-chart-legend-label">{group.label}</strong>{' '}
+												{`${pluralMembers(group.members)} · ${duesShare(group.members, duesTotalMembers)}`}
+											</span>
+										</div>
+									))}
+								</div>
 							</div>
 						</div>
 						{duesDataTable(duesGroups, duesTotalAnnual)}

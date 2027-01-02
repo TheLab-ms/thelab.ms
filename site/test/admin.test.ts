@@ -231,6 +231,13 @@ describe('Admin', () => {
 			'aria-label="Membership dues volume: $230.00 per month across 8 members; Discounted: $170.00 per month (73.9%), 6 members; Full price: $60.00 per month (26.1%), 2 members"',
 		);
 		expect(html).toContain('<text class="admin-chart-total" x="90" y="88" text-anchor="middle">$230.00</text>');
+		expect(html).toContain(
+			'aria-label="Discounted vs non-discounted members: 8 members; Discounted: 6 members (75.0%); Full price: 2 members (25.0%)"',
+		);
+		expect(html).toContain('<text class="admin-chart-total" x="90" y="88" text-anchor="middle">8</text>');
+		expect(html).toContain(
+			'<text class="admin-chart-total-label" x="90" y="104" text-anchor="middle">members</text>',
+		);
 		expect(html).toContain('<th scope="row">Discounted</th><td>6</td><td>$170.00</td><td>73.9%</td>');
 		expect(html).toContain('<th scope="row">Full price</th><td>2</td><td>$60.00</td><td>26.1%</td>');
 		expect(html).toContain('<th scope="row">Total</th><td>8</td><td>$230.00</td><td>100.0%</td>');

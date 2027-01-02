@@ -2539,11 +2539,24 @@ a:focus:not(:focus-visible) {
 	stroke: var(--color-bg-alt);
 	stroke-width: 1;
 }
+.admin-chart-compositions {
+	display: grid;
+	gap: 1.5rem;
+	margin-top: 0.75rem;
+}
+@media (min-width: 760px) {
+	.admin-chart-compositions {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
 .admin-chart-composition {
 	display: flex;
 	align-items: center;
 	gap: 1.5rem;
 	margin-top: 0.75rem;
+}
+.admin-chart-compositions .admin-chart-composition {
+	margin-top: 0;
 }
 .admin-chart-donut {
 	flex: 0 0 180px;
